@@ -147,17 +147,51 @@ take them too, though each only goes for a share of them.
 The fastest computer kart (OHM) is beaten by drifting the bends and spending Overdrive
 well. Driving cleanly without either lands you mid-pack.
 
-## Windows build
+## Building and releases
+
+### Automated GitHub Releases
+
+Push a version tag (`v*`) or run the **Release Binaries** workflow manually in GitHub
+Actions (`.github/workflows/release.yml`):
 
 ```sh
+git tag v1.0.0
+git push origin v1.0.0
+```
+
+The workflow runs the full headless test suite (`tools/test.sh`), exports and smoke-tests
+native binaries on **Windows** (`x86_64` + `arm64`), **Linux** (`x86_64` + `arm64`), and
+**macOS** (Universal `arm64` + `x86_64` `.dmg`), generates `SHA256SUMS.txt`, and publishes
+the GitHub Release automatically. Running **Release Binaries** manually with an empty tag
+performs a dry-run build and uploads downloadable workflow artifacts without creating a
+release.
+
+Optional code-signing secrets (not required; macOS builds are ad-hoc signed by default):
+
+- **macOS Developer ID & notarization:** `MACOS_SIGNING_CERT_P12_BASE64`,
+  `MACOS_SIGNING_CERT_PASSWORD`, `MACOS_SIGNING_IDENTITY`, and (for notarization)
+  `APPLE_ID`, `APPLE_TEAM_ID`, `APPLE_APP_SPECIFIC_PASSWORD`.
+- **Windows Authenticode:** `WINDOWS_CERT_PFX_BASE64`, `WINDOWS_CERT_PASSWORD`.
+
+### Local builds
+
+```sh
+tools/export.sh all          # Windows (x86_64, arm64), Linux (x86_64, arm64), macOS
+tools/export.sh linux        # single target: windows | windows-arm64 | linux | linux-arm64 | macos
 tools/export_windows.sh      # -> build/windows/VOLTLINE.exe (one file, game data embedded)
 ```
 
-Needs the Godot 4.7.2 export templates (`windows_release_x86_64.exe`,
-`windows_debug_x86_64.exe`, from `Godot_v4.7.2-stable_export_templates.tpz` on the Godot
-download page) in `~/Library/Application Support/Godot/export_templates/4.7.2.stable/`.
-The preset is "Windows Desktop" in `export_presets.cfg`. On Windows the game renders
-with Vulkan (Forward+), falling back to Direct3D 12 and then OpenGL.
+On Windows PowerShell:
+
+```powershell
+.\tools\export.ps1 -Target windows
+.\tools\export.ps1 -Target all -GodotPath C:\path\to\Godot_v4.7.2-stable_win64_console.exe
+```
+
+Local exports need the Godot 4.7.2 export templates (`Godot_v4.7.2-stable_export_templates.tpz`
+from the Godot download page) installed for your OS (`export_presets.cfg` defines all five
+presets). On Windows the game renders with Vulkan (Forward+), falling back to Direct3D 12
+and then OpenGL.
 
 ## Tests
 
