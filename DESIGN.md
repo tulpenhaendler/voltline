@@ -1193,6 +1193,17 @@ puts the kart on the main lap.
   kart onto its route. Past the gore it takes whatever lap the kart is really on as its
   route; after the merge its route is the main lap again. It only steers for batteries
   of its route and only reacts to rivals that are on the lap it is on.
+  As built: the two streams keep to their own side of the trunk over the 90 m before the
+  split and stay 1.8 m clear of the line between the roads in the zones (target clamped,
+  so batteries and rivals cannot pull a kart across); a driver that cannot cross in the
+  road left, or is under 0.4 s from the gore, drives the branch it is on; after the merge
+  the route stays the alt lap for 60 m (the two lines are on opposite halves there) and
+  then becomes the main lap. Analysing both laps of Neo Taipei costs a driver 23-29 ms,
+  once. `RaceManager.stats_of()` adds `alt_laps` and `lap_changes`; `BatteryField.find_hit(
+  ..., fork_index)` and `fork_of(i)`; `AIDriver.set_route_pickups(fork_index, list)` and the
+  knob `alt_share` (default `lerp(0.3, 0.7, skill)`); a `ScriptDriver` step with `"fork": i`
+  is in that alt lap's metres, any other step is matched on `kart.lap_s`. Section banners
+  are not raised inside an overlap zone, and returning to the main lap is silent.
 - Ranking stays by `progress`, which runs at the main lap's pace on either branch (a
   longer branch simply counts fewer main-lap metres per metre driven).
 
@@ -1404,7 +1415,7 @@ outline and no such problem.
 
 ---
 
-## 15. Neo Taipei (level owner)
+## 15. Neo Taipei (level owner) — brief, then as built
 
 A night city: neon boulevard, a temple, a classical garden, twin towers with a bridge
 between them, a river, a night market, a Ferris wheel, sky lanterns, a dragon. It is the
@@ -1490,3 +1501,53 @@ run_in hair_in hair_out`; in `alt_features()`: `fork_split ramp_up_in roof_in ki
 landing open_in open_out ramp_down_in ramp_down_out fork_merge`. `drive_hints(t)` works for
 either lap (`no_rail`, `gaps`, `corners`, `blind`: the two crests of the Sky Bridge,
 `inverted`: none).
+
+### As built
+
+The brief above was the plan; these are the numbers of the lap that was laid
+(`level/tools/taipei_report.gd` prints all of them, `--solve` re-solves the closing and
+fork parameters after a change to `TaipeiLayout.P`).
+
+- **Laps.** Main lap (Market Street) 2597.0 m, alt lap (Lantern Skyway) 2598.0 m; both
+  close with a 29.9 m straight connector. Both programs are padded to whole builder
+  steps and the alt branch is a whole number of steps longer, so the shared road of the
+  two laps agrees to 0.3 mm and `s` after the merge differs by the shift (0.996 m) to
+  0.07 mm. Seven solved parameters: three for the closure (`bridge_out`, `run_len`,
+  `garden_slope`), four for the fork.
+- **Sections** (main lap s): Neon Boulevard 0, Dragon Gate 150, Lantern Temple 260, Jade
+  Garden 438, Sky Bridge 746, Riverside Sweep 1093, Night Market 1364 (Lantern Skyway on
+  the alt lap from 1414), Ferris Loop 1788, Lantern Festival 2004, Dragon Hairpin 2134.
+- **The fork**: split 1410 (the same on both laps), roads apart from 1446, together
+  again from 1737 / 1738, merge 1771 / 1772 (main / alt). It is 357 m of westward
+  advance, longer than planned, because the Skyway needs its ramp, kicker, gap, a 51 m
+  railed landing, the 50 m open roof and its ramp down, each with 12 m of straight
+  between a bend and a slope. Market Street therefore has two chicanes (16/32/16 degrees
+  at radius 45) instead of one. The island between the branches is 12 to 17 m wide.
+- **The Skyway's gap**: 14 m on a crest 10.9 m up, clears from 31 m/s; at 40 m/s a kart
+  lands 2.9 m past the far edge, with 51 m of railed road after it.
+- **Placements**: 20 Cells, 6 Power Cells (one in mid-air over the gap), 6 boost pads
+  (one on the Skyway's ramp, `"fork": 0`).
+- **Balance** (`tests/test_race_taipei.gd`, two seeds, six computer karts): everyone
+  finishes, nobody falls; laps from about 58 s (OHM) to 72 s (GAUSS); a clean Skyway
+  pass is 0.1-0.2 s quicker than Market Street.
+- **What you see** is assembled by `TaipeiDresser` from `TaipeiSky` and one file per
+  piece, each `static func build(level: Level) -> Node3D` in its own zone of the map:
+  `taipei_street` (the road of both laps as a cel-shaded street that keeps the neon grid,
+  rails coloured by section, section bars with their names painted on the road, kerbs,
+  the fork's arrows, wedges and crash cushions, the start gate, embankments), `_temple`
+  (the Dragon Gate, the temple you drive through, the pagoda), `_garden` (terraces, the
+  moon gate, the pond and koi under the Koi Bridge, pavilion, tea house), `_market` (the
+  arch, food trucks, carts, stalls and sign walls along Market Street, lantern strings,
+  the rooftops and the alley under the Skyway), `_landmarks` (the twin towers and the Sky
+  Bridge, the river, the Ferris wheel round the loop, the sky lanterns round the barrel
+  roll, the dragon in the hairpin) and `_city` (the boulevard's shophouses and signs, the
+  MRT, the blocks between and beyond). `TaipeiKit.corridor_report()` checks that nothing
+  of the scenery is inside the space the karts and the camera use on either lap
+  (`|x| < half_width + 2.2`, `-0.2 < h < 7.5`); `tests/test_level_taipei_build.gd` runs it
+  over every piece. Without the city the level is about 310,000 triangles and builds
+  in under a second.
+- **Not verified**: anything on the Forward+ renderer (Vulkan, Metal, D3D12). Every
+  picture of this level was rendered with the OpenGL Compatibility renderer in software;
+  the toon shader's colour handling has a branch for Forward+ written from theory
+  (`toon_encode()` in `level/shaders/toon.gdshaderinc`), and the sky shader likewise.
+  Check both on a real GPU before shipping. Frame time on the handheld is unmeasured.
