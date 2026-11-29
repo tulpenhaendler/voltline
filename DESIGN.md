@@ -1005,3 +1005,154 @@ also takes "Half SBS": a 1920x1080 picture whose halves are stretched back to fu
 width per eye. So for FULL the game has to be fullscreen on the glasses' screen (rows
 SCREEN and FULLSCREEN) with the glasses in 3D mode.
 
+
+---
+
+## 12. Forks: a road that splits and comes together again (foundation + kart + race)
+
+A level may have places where the road splits into two branches that rejoin later. The
+model keeps everything else in the game as it is: **two closed laps that are the same
+road except between the split and the merge.**
+
+- The **main lap** is the level's `TrackPath`, as before (`Level.track`, `RaceManager.track`,
+  `Kart.lap_track`). It runs through one branch. Progress, laps, ranks, the grid, the
+  minimap's lap position and every `s` in a placement that does not say otherwise are
+  in its metres.
+- The **alt lap** is a second closed `TrackPath` built from the same `TrackBuilder`
+  program with the other branch in the middle. Outside the fork it is the same road
+  (same centre line to within a few millimetres); `s` is the same on both laps up to the
+  split and differs by the constant `shift = alt.length - main.length` after the merge.
+- The two branches leave the common road **tangentially and in one plane** (a Y: each
+  bends away from the trunk's axis, both stay flat until they are apart), so for the
+  first metres the two roads overlap. From the **split** (centre lines part) to the
+  **gore** (the two roads no longer overlap; their inner rails begin there, as a V) and
+  from the **join** (they touch again; inner rails end) to the **merge** (centre lines
+  one again) there are two **overlap zones**. In a zone the inner edge of each lap has
+  no rail and no drop: the other branch's road is behind it. That edge is marked
+  **soft**: its wall byte is `TrackPath.WALL_SOFT` (2).
+- A kart is always on exactly one lap (`Kart.track`): the main lap, or, between a split
+  and its merge, that fork's alt lap. **Which branch a kart takes is decided by where it
+  drives**: in an overlap zone it belongs to the lap on whose road it has more room
+  (`half_width - |x|`), so it changes lap, invisibly, as it crosses the line between
+  the two roads. At the gore the rails begin and it stays on the lap it is on. After the
+  merge every kart is back on the main lap.
+
+### TrackPath additions (`core/track_path.gd`)
+
+```gdscript
+const WALL_NONE := 0               # open edge: nothing there, a kart that slides off falls
+const WALL_RAIL := 1               # solid rail
+const WALL_SOFT := 2               # no rail and no drop: the other branch of a fork continues beyond this edge
+var forks: Array = []              # TrackFork, in lap order. Only on a main lap; empty on every other track
+func has_wall(s, side) -> bool     # true for WALL_RAIL only (was: != 0)
+func is_soft(s, side) -> bool      # true for WALL_SOFT
+func edge_at(s, side) -> int       # the wall byte of the interval s lies in
+```
+
+Wall bytes other than 0 and 1 are only ever written by `TrackFork.link()`. Code that
+asks "is this edge open (a fall)?" tests `== WALL_NONE` (the AI's `_open`, hazard bands,
+edge beacons); code that asks "is there a rail?" tests `== WALL_RAIL` (rail meshes,
+`has_wall`). A soft edge is neither. `_build_flares()` treats a soft interval as "not
+open", so a rail that begins at a gore or at the end of a merge gets **no flare**
+(`rail_out_at` is 0 there and on the soft stretch itself).
+
+### TrackFork (`core/track_fork.gd`, RefCounted)
+
+```gdscript
+class_name TrackFork
+var alt: TrackPath            # the closed lap through the other branch (the main lap is not referenced: no reference cycle)
+var index: int                # position in main.forks
+var side: int                 # +1: the alt branch leaves on the right of the main road, -1: on the left
+var main_length: float        # length of the main lap
+var split_s: float            # last s at which the two centre lines are still one (the same number on both laps)
+var gore_main: float          # main-lap s from which the roads no longer overlap (main's inner rail begins)
+var gore_alt: float           # the same on the alt lap
+var join_main: float          # main-lap s from which they overlap again (main's inner rail ends)
+var join_alt: float
+var merge_main: float         # main-lap s from which the centre lines are one again
+var merge_alt: float          # the same point on the alt lap
+var shift: float              # merge_alt - merge_main = alt.length - main_length
+
+static func link(main: TrackPath, alt: TrackPath) -> TrackFork
+	# Measures everything above from the geometry of the two laps, writes WALL_SOFT into
+	# main's wall on `side` over [split_s, gore_main) and [join_main, merge_main) and into
+	# alt's wall on `-side` over [split_s, gore_alt) and [join_alt, merge_alt), calls
+	# finalize() on both, appends the fork to main.forks and returns it.
+	# Pushes an error and returns null if the laps do not share their road outside one
+	# stretch, or never separate inside it.
+func to_main(s_alt: float) -> float       # main-lap equivalent of an alt-lap s: s before the split, linear across the branch, s - shift after the merge
+func to_alt(s_main: float) -> float       # alt-lap s of a main-lap s on the shared road (s, or s + shift after the merge); linear across the branch
+func main_on_branch(s: float) -> bool     # split_s <= s < merge_main
+func alt_on_branch(s: float) -> bool      # split_s <= s < merge_alt
+func main_in_zone(s: float) -> bool       # inside an overlap zone, padded by ZONE_PAD: where a kart on the main lap may change to the alt lap
+func alt_in_zone(s: float) -> bool
+func alt_inner_edge(s_alt: float) -> float  # for meshes: |x| on the alt lap's inner side where the alt road's OWN surface begins (half_width outside
+                                            # the zones; less inside them, where the rest of its width is the main road's surface: draw alt's road
+                                            # from there outward so the two meshes do not overlap). 
+const ZONE_PAD := 2.0
+```
+
+`link()` finds the split and the merge by comparing the two centre lines sample by
+sample (they agree to millimetres on the shared road), the side from where the alt
+centre line goes, and the gore / join by walking the alt road's inner edge until it
+leaves / re-enters the main road's width. A fork must not straddle `s = 0`, both
+branches must be on the road (`surface`) and railed on their outer sides through the
+zones, and half-widths must be equal and constant through the zones.
+
+### Kart (`kart/kart.gd`) with forks
+
+```gdscript
+var track: TrackPath          # the lap the kart is on now: lap_track, or between a split and its merge a fork's alt lap
+var lap_track: TrackPath      # the main lap (what setup() was given)
+var fork: TrackFork           # the fork whose alt lap the kart is on; null on the main lap
+var lap_s: float              # main-lap equivalent of s (== s on the main lap)
+signal lap_switched(fork: TrackFork, to_alt: bool)     # the kart changed lap (not emitted by setup / respawn placement)
+```
+
+Every tick, right after the kart has moved and been projected onto `track` (step 4 of
+§6) and before the rails:
+
+1. On the main lap with `forks` not empty: for the fork whose zone `s` is in
+   (`main_in_zone`), project the kart's position onto `fork.alt` (hint `to_alt(s)`).
+   If that lands on the alt branch (`alt_on_branch`), within 1.5 m of the kart's height,
+   and the kart has more room there (`alt half_width - |x_alt| > main half_width - |x| +
+   SWITCH_HYST`, 0.1 m), the kart changes to the alt lap.
+2. On an alt lap: outside `[split_s, merge_alt)` it goes back to the main lap (hint
+   `to_main(s)`); inside a zone (`alt_in_zone`) it goes back when it has more room on
+   the main road by the same rule.
+3. A change of lap keeps the world position, velocity and heading and replaces `track`,
+   `fork`, `s`, `x`, `h` by the projection on the new lap (`h = 0` when grounded); the
+   remembered points of the old lap (`_left_s`, `_gap_s`) move by the same `s` offset and
+   the rail memory is cleared, so a rail on the new lap is met as one that begins here.
+4. `lap_s` is updated every tick and `progress += lap_track.s_diff(lap_s, lap_s before)`;
+   laps are counted against `lap_track.length`. On a track without forks all of this
+   is the code as it was: `lap_s == s`, bit for bit the same results.
+
+A respawn stays on the lap the kart is on (it fell on that branch). `setup()` always
+puts the kart on the main lap.
+
+### Race, batteries, AI with forks
+
+- **Placements.** A battery or boost pad whose `(s, x)` is on a fork's alt lap carries
+  `"fork": <index in track.forks>`; without the key it is on the main lap. A kart
+  only meets the ones of the lap it is on (`BatteryField.find_hit(..., fork_index)`,
+  `RaceManager._check_pads`). Nothing is placed inside an overlap zone.
+- **Bumps** compare karts by world position, in the road frame of the first kart's own
+  lap (`a.track.frame_at(a.s)`); karts on different laps only touch where their roads
+  overlap. Two karts on the main lap are handled exactly as before.
+- **Sections.** `RaceManager` reads the player's section from the lap it is on
+  (`player.track.section_of(player.s)`); placements carry `section_names` (mark ->
+  display name) covering the marks of both laps, so each branch can have its own name.
+- **AIDriver** steers along a **route**: the main lap or a fork's alt lap. About 250 m
+  before a split it chooses (a hash of its seed, the lap and the fork: the same race
+  replays exactly; `alt_share` is the chance of taking the alt branch, from skill unless
+  set), analyses each lap once and keeps both analyses. While its route is not the lap
+  the kart is on (approaching the split) it reads its own position by projecting the
+  kart onto its route. Past the gore it takes whatever lap the kart is really on as its
+  route; after the merge its route is the main lap again. It only steers for batteries
+  of its route and only reacts to rivals that are on the lap it is on.
+- Ranking stays by `progress`, which runs at the main lap's pace on either branch (a
+  longer branch simply counts fewer main-lap metres per metre driven).
+
+`core/demo_fork.gd` (`DemoFork.build() -> TrackPath`) is a small test circuit with one
+fork (flat main branch, alt branch with a climb and a gap), for the tests of all this.
