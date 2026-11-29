@@ -17,6 +17,15 @@ extends Node
 ## Drivers: every kart has an AIDriver. The player's kart is driven by the driver given
 ## to set_player_driver() while racing, and by its AIDriver ("autopilot") on the title
 ## screen, after the finish, and whenever player_autopilot is set.
+##
+## Forks (DESIGN.md section 12). `track` is the main lap: the grid, progress, ranks and
+## the finish are in its metres whichever branch a kart takes. A kart that is between a
+## split and its merge on the other branch is on that fork's alt lap (Kart.track,
+## Kart.fork), and its s and x are that lap's: batteries and boost pads that carry
+## "fork": i are only met by karts on that lap, the others only by karts on the main
+## lap; karts on different laps are compared by where they are in the world; and the
+## player's section is read from the lap the player is on. On a track without forks
+## none of that runs.
 
 enum State { TITLE, COUNTDOWN, RACING, FINISHED }
 
@@ -60,7 +69,7 @@ var player_autopilot: bool = false   ## true: the player's kart is always driven
 var section_laps: int = 1            ## section_entered is emitted on the player's first this-many laps (a track tour, not a ticker)
 var clock: float = 0.0               ## seconds since GO; keeps running until everyone is home
 var field: BatteryField = BatteryField.new()
-var boost_pads: Array = []           ## {s0, s1, x, half_width, where}
+var boost_pads: Array = []           ## {s0, s1, x, half_width, where}; with "fork": on that fork's alt lap
 var grid_slots: Array = []           ## {s, x}, pole first
 var sections: Array = []             ## {name, mark, s0, s1}
 var finish_order: Array = []         ## karts in the order they finished
@@ -71,6 +80,9 @@ var sim_ticks: int = 0
 var _entries: Array[Entry] = []
 var _section_names: Dictionary = {}  # mark -> display name
 var _player_mark: String = ""
+var _player_on_alt: bool = false     # the player's mark was last read on an alt lap
+var _forked: bool = false            # the track has forks
+var _pad_fork: PackedInt32Array = PackedInt32Array()   # per boost pad: -1 = main lap, else its fork
 var _beat: int = 4
 var _bump_cooldown: Dictionary = {}  # pair key -> seconds
 
@@ -84,6 +96,8 @@ class Entry extends RefCounted:
 	var roster_ai: AIDriver          # the one built from the roster; `ai` unless replace_ai() swapped it
 	var human: RefCounted = null     # the player's own driver, if any
 	var prev_s: float = 0.0
+	var prev_fork: int = -1          # the lap prev_s is on: -1 the main lap, else that fork's alt lap
+	var alt_run: bool = false        # it is on an alt branch, past the gore (counted in stats.alt_laps)
 	var on_pad: int = -1
 	var stats: Dictionary = {}
 	var appetite: float = 1.0        # share of the batteries this kart goes for each lap
@@ -92,6 +106,7 @@ class Entry extends RefCounted:
 	var wants: PackedByteArray       # per battery: on this lap's shopping list (empty = all)
 	var wants_lap: int = -999
 	var pickups: Array[Dictionary] = []   # what its AIDriver steers for: {s, x, available}
+	var alt_pickups: Array = []      # the same per fork, for that fork's alt lap: [{s, x, available, index}]
 
 
 # ---------------------------------------------------------------------------
@@ -99,8 +114,9 @@ class Entry extends RefCounted:
 # ---------------------------------------------------------------------------
 
 ## placements: Level.make_placements(track) — {batteries, boost_pads, grid_slots,
-## sections}. battery_nodes: the level's battery nodes (optional; headless races
-## pass none).
+## sections} and, for a track with forks, section_names (mark -> display name for the
+## marks of every lap). battery_nodes: the level's battery nodes (optional; headless
+## races pass none).
 func setup(p_track: TrackPath, placements: Dictionary, battery_nodes: Array = []) -> void:
 	track = p_track
 	boost_pads = placements.get("boost_pads", [])
@@ -109,6 +125,14 @@ func setup(p_track: TrackPath, placements: Dictionary, battery_nodes: Array = []
 	_section_names.clear()
 	for sec: Dictionary in sections:
 		_section_names[str(sec["mark"])] = str(sec["name"])
+	var names: Dictionary = placements.get("section_names", {})
+	for mark: Variant in names:
+		_section_names[str(mark)] = str(names[mark])
+	_forked = not track.forks.is_empty()
+	_pad_fork.resize(boost_pads.size())
+	for i in boost_pads.size():
+		var fork := int((boost_pads[i] as Dictionary).get("fork", -1))
+		_pad_fork[i] = fork if fork >= 0 and fork < track.forks.size() else -1
 	field.setup(track, placements.get("batteries", []), battery_nodes)
 
 
@@ -199,13 +223,17 @@ func replace_ai(kart: Kart, ai: AIDriver, appetite: float = 1.0) -> void:
 	e.rest_left = 0.0
 	_refresh_wants(e)
 	ai.set_pickups(e.pickups)
+	for fi in e.alt_pickups.size():
+		ai.set_route_pickups(fi, e.alt_pickups[fi])
 	ai.set_rivals(karts)
 	e.ai = ai
 
 
 ## Counters since the last start: respawns, falls, wall_hits, jumps, landings, cells,
 ## power_cells, pads, overdrives, boosts [SPARK, SURGE, PLASMA], drift_stage_max,
-## bumps, start_boost.
+## bumps, start_boost, and for a track with forks alt_laps (how many times the kart
+## went through an alt branch: past its gore on the alt lap) and lap_changes (how many
+## times it changed lap, either way).
 func stats_of(kart: Kart) -> Dictionary:
 	var e := _entry_of(kart)
 	return e.stats if e != null else {}
@@ -263,10 +291,16 @@ func tick(dt: float) -> void:
 	# drivers, then karts, in grid order
 	for e in _entries:
 		e.prev_s = e.kart.s
+		var respawns := 0
+		if _forked:
+			e.prev_fork = _fork_of(e.kart)
+			respawns = int(e.stats["respawns"])
 		var drv: RefCounted = e.human if _human_drives(e) else e.ai
 		if drv != null:
 			drv.call(&"update", dt)
 		e.kart.tick(dt)
+		if _forked:
+			_count_laps(e, respawns)
 
 	_bump_karts(dt)
 	_collect_batteries(dt)
@@ -325,7 +359,29 @@ func _human_drives(e: Entry) -> bool:
 
 static func _fresh_stats() -> Dictionary:
 	return {"respawns": 0, "falls": 0, "wall_hits": 0, "jumps": 0, "landings": 0, "cells": 0, "power_cells": 0,
-			"pads": 0, "overdrives": 0, "boosts": [0, 0, 0], "drift_stage_max": 0, "bumps": 0, "start_boost": false}
+			"pads": 0, "overdrives": 0, "boosts": [0, 0, 0], "drift_stage_max": 0, "bumps": 0, "start_boost": false,
+			"alt_laps": 0, "lap_changes": 0}
+
+
+# The lap a kart is on, as BatteryField and the pads count it: -1 the main lap, else
+# the index of the fork whose alt lap it is.
+static func _fork_of(kart: Kart) -> int:
+	return -1 if kart.fork == null else kart.fork.index
+
+
+# Forks, after a kart's tick: its changes of lap and its passes of an alt branch.
+# `respawns` is its count of respawns before the tick: where a respawn puts a kart is
+# not a change of lap by driving. A kart has gone through an alt branch once it is past
+# the gore on the alt lap: before that it may still cross back to the main road.
+func _count_laps(e: Entry, respawns: int) -> void:
+	var k := e.kart
+	if _fork_of(k) != e.prev_fork and int(e.stats["respawns"]) == respawns:
+		e.stats["lap_changes"] += 1
+	if k.fork == null:
+		e.alt_run = false
+	elif not e.alt_run and k.s >= k.fork.gore_alt:
+		e.alt_run = true
+		e.stats["alt_laps"] += 1
 
 
 func _place_on_grid() -> void:
@@ -334,6 +390,8 @@ func _place_on_grid() -> void:
 				else {"s": track.length - 8.0 - 7.0 * e.index, "x": 0.0}
 		e.kart.setup(track, float(slot["s"]), float(slot["x"]))
 		e.prev_s = e.kart.s
+		e.prev_fork = -1
+		e.alt_run = false
 		e.on_pad = -1
 
 
@@ -373,12 +431,34 @@ func _reset_field() -> void:
 		e.pickups = []
 		for it in field.items:
 			e.pickups.append({"s": it["s"], "x": it["x"], "available": true})
+		e.alt_pickups = _alt_pickups() if _forked else []
 		_refresh_wants(e)
 		ai.set_pickups(e.pickups)
+		for fi in e.alt_pickups.size():
+			ai.set_route_pickups(fi, e.alt_pickups[fi])
 		ai.set_rivals(karts)
 		e.ai = ai
 	_player_mark = track.section_of(player.s) if player != null else ""
+	_player_on_alt = false
 	_update_ranks()
+
+
+# What a computer driver steers for along each fork's alt lap, in that lap's metres:
+# the batteries of the alt branch, and those of the main lap that are not on the main
+# branch (the road before the split and after the merge is the same road).
+func _alt_pickups() -> Array:
+	var out: Array = []
+	for f: TrackFork in track.forks:
+		var list: Array[Dictionary] = []
+		for it in field.items:
+			var on := int(it["fork"])
+			var s: float = it["s"]
+			if on == f.index:
+				list.append({"s": s, "x": it["x"], "available": true, "index": it["index"]})
+			elif on < 0 and not f.main_on_branch(s):
+				list.append({"s": f.to_alt(s), "x": it["x"], "available": true, "index": it["index"]})
+		out.append(list)
+	return out
 
 
 # A computer driver only goes for (and only takes) a share of the batteries, drawn
@@ -401,6 +481,17 @@ func _refresh_wants(e: Entry) -> void:
 func _refresh_pickups(e: Entry) -> void:
 	for i in e.pickups.size():
 		e.pickups[i]["available"] = field.is_available(i) and (e.wants.is_empty() or e.wants[i] != 0)
+	if not _forked:
+		return
+	# the main lap's list has an entry for every battery: those of an alt lap are never
+	# there for a driver on the main lap
+	for i in e.pickups.size():
+		if field.fork_of(i) >= 0:
+			e.pickups[i]["available"] = false
+	for list: Array in e.alt_pickups:
+		for p: Dictionary in list:
+			var i := int(p["index"])
+			p["available"] = field.is_available(i) and (e.wants.is_empty() or e.wants[i] != 0)
 
 
 static func _hash01(a: int, b: int, c: int, d: int) -> float:
@@ -427,7 +518,14 @@ func _collect_batteries(dt: float) -> void:
 			_refresh_wants(e)
 		if k.respawning:
 			continue
-		var hit := field.find_hit(k.s, e.prev_s, k.x, k.h, e.wants)
+		var hit: int
+		if _forked:
+			# after a change of lap the kart's s is in other metres than a tick ago (at a
+			# merge it jumps by the fork's shift): nothing is swept on that tick
+			var on := _fork_of(k)
+			hit = field.find_hit(k.s, e.prev_s if on == e.prev_fork else k.s, k.x, k.h, e.wants, on)
+		else:
+			hit = field.find_hit(k.s, e.prev_s, k.x, k.h, e.wants)
 		if hit < 0:
 			continue
 		var kind := field.take(hit)
@@ -445,7 +543,10 @@ func _check_pads() -> void:
 		var k := e.kart
 		var on := -1
 		if k.grounded and not k.respawning:
+			var lap := _fork_of(k) if _forked else -1
 			for i in boost_pads.size():
+				if _forked and _pad_fork[i] != lap:
+					continue                     # a pad of another lap
 				var pad: Dictionary = boost_pads[i]
 				if k.s >= float(pad["s0"]) and k.s <= float(pad["s1"]) \
 						and absf(k.x - float(pad["x"])) <= float(pad["half_width"]) + PAD_MARGIN:
@@ -459,7 +560,10 @@ func _check_pads() -> void:
 
 
 # Karts are ellipses in the road plane (long along the road). Touching karts exchange
-# velocity along the contact normal and are pushed apart.
+# velocity along the contact normal and are pushed apart. With one of the two on the
+# alt lap of a fork their s are not on one scale: they are compared by where they are
+# in the world, in the road frame of the first kart's own lap, so karts on different
+# laps touch where their roads overlap and nowhere else.
 func _bump_karts(dt: float) -> void:
 	for key: int in _bump_cooldown.keys():
 		var left: float = float(_bump_cooldown[key]) - dt
@@ -474,9 +578,15 @@ func _bump_karts(dt: float) -> void:
 			continue
 		for j in range(i + 1, n):
 			var b: Kart = karts[j]
-			if b.respawning or absf(track.s_diff(a.s, b.s)) > 5.0:
-				continue
-			var fr := track.frame_at(a.s)
+			var fr: Transform3D
+			if _forked and (a.fork != null or b.fork != null):
+				if b.respawning or a.pos.distance_squared_to(b.pos) > 25.0:
+					continue
+				fr = a.track.frame_at(a.s)
+			else:
+				if b.respawning or absf(track.s_diff(a.s, b.s)) > 5.0:
+					continue
+				fr = track.frame_at(a.s)
 			var d := b.pos - a.pos
 			if absf(d.dot(fr.basis.y)) > 1.3:
 				continue
@@ -564,7 +674,28 @@ func _update_ranks() -> void:
 func _update_section() -> void:
 	if player == null:
 		return
-	var mark := track.section_of(player.s)
+	var mark: String
+	if _forked:
+		# Read on the lap the player is on, so each branch of a fork has its own name. In
+		# the stretches where the two roads overlap the player can still change lap by
+		# drifting across: nothing is announced there. And coming back to the main lap
+		# is not entering a section: the one the merge lies in began before the fork.
+		var pf := player.fork
+		if pf != null:
+			if player.s < pf.gore_alt or player.s >= pf.join_alt:
+				return
+		else:
+			for f: TrackFork in track.forks:
+				if (player.s >= f.split_s and player.s < f.gore_main) or (player.s >= f.join_main and player.s < f.merge_main):
+					return
+		mark = player.track.section_of(player.s)
+		var was_alt := _player_on_alt
+		_player_on_alt = pf != null
+		if was_alt and pf == null:
+			_player_mark = mark
+			return
+	else:
+		mark = track.section_of(player.s)
 	if mark == _player_mark:
 		return
 	_player_mark = mark

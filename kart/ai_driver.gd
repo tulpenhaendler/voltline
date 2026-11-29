@@ -21,9 +21,26 @@ extends RefCounted
 ## Deterministic: same track, skill, seed and inputs give the same outputs. reset(seed)
 ## puts a driver back exactly as new, so a race keeps its drivers from start to start
 ## and only the first one pays for the track analysis.
+##
+## Forks (DESIGN.md section 12). Where the road splits the level has two laps, and the
+## driver steers along one of them, its `route`: `track` (the main lap) or a fork's alt
+## lap. Every lap is analysed once, and the analyses are kept: changing route swaps one
+## for the other. CHOOSE_AHEAD metres before a split the driver picks a branch (a hash
+## of its seed, the kart's lap and the fork against `alt_share`, so a race replays
+## exactly and the stream of random numbers is the one it always was). Each lap's line
+## keeps to its own side of the trunk before the split and to its own road where the
+## two overlap, so the kart is carried onto the branch by where it drives (which is how
+## a kart changes lap). While the route is not the lap the kart is on (the alt route
+## before the split, a kart that was pushed across) the driver reads its place on the
+## route by projecting the kart onto it. From the gore on it goes with the lap the kart
+## is really on, and before that it gives the other branch up as soon as it could no
+## longer get across. After the merge it keeps to its route until the two laps' lines
+## are one again (FORK_TAIL), and then it is on the main lap as before. On a track
+## without forks none of this runs: route is track.
 
 var kart: Kart
-var track: TrackPath
+var track: TrackPath                 ## the main lap (the level's lap)
+var route: TrackPath                 ## the lap it steers along: track, or around a fork that fork's alt lap
 var skill: float                     ## 0 = Sunday driver, 1 = ace
 var rng_seed: int
 
@@ -38,6 +55,7 @@ var lane_bias: float                 ## metres, constant sideways preference
 var drift_min_angle: float           ## radians of bend left before a drift is worth starting (1.9 to 1.7, some 100 degrees: in less than that a drift does not reach SPARK before the button has to come up)
 var drift_max_stage: int             ## cashes the drift in once this stage is reached
 var battery_reach: float             ## metres off the line it will go for a battery
+var alt_share: float                 ## 0..1: how often it takes the alt branch at a fork (0 never, 1 always; from skill 0.3 to 0.7)
 var use_overdrive: bool = true
 var plan_brake: float                ## m/s^2 the speed plan assumes it can shed (18)
 var plan_road_share: float           ## the plan never assumes a bend wider than the road's own radius / this (0.8)
@@ -58,7 +76,18 @@ var drift_rest: float                ## seconds between the end of one drift and
 var target_x: float = 0.0
 var target_speed: float = 0.0
 var drifts_started: int = 0
-var analyses: int = 0                ## how often the track has been analysed (about 8 ms each)
+var analyses: int = 0                ## how many laps have been analysed (about 8 ms each; a track with forks has one lap more per fork)
+
+const CHOOSE_AHEAD := 250.0          ## metres before a split at which the branch is chosen
+const FORK_KEEP := 1.8               ## metres the line keeps on its own side of the line between the two roads of a fork (and of the trunk's centre at the split and the merge)
+const FORK_APPROACH := 90.0          ## metres before a split over which the line moves over to its side of the trunk
+const FORK_EXIT := 40.0              ## metres after a merge over which the line gets the whole road back
+const FORK_TAIL := 60.0              ## metres after a merge for which a driver that came along the alt branch stays on that lap's line (by then the two laps' lines are the same)
+const FORK_COMMIT := 0.4             ## seconds before a gore from which the driver goes with the lap the kart is on
+const FORK_REACT := 0.25             ## seconds a change of mind takes to show in the kart's path
+const FORK_CROSS_RATE := 0.5         ## rad/s the driver counts on for getting across to its branch (a kart turns faster: this leaves room for the branch bending away and for straightening up)
+const RIVAL_NEAR := 60.0             ## metres within which a kart on another lap is looked at (placed on the route by projection)
+const RIVAL_HEIGHT := 3.0            ## ...unless it is this far above or below the route's road (another level of the track)
 
 const _LINE_RADIUS := 42.0           # bend radius at which the line is fully on the inside
 const _GAP_CLEAR := 70.0             # no braking / drifting / weaving this close before a jump
@@ -75,6 +104,8 @@ var _gap_ahead: PackedFloat32Array   # metres to the next gap (0 inside one)
 var _turn_rem: PackedFloat32Array    # radians of drift-worthy bend left from here
 var _turn_ok: PackedByteArray        # 1 = that bend has rails all the way and no jump
 var _open: PackedByteArray           # 1 = a rail is missing here
+var _x_lo: PackedFloat32Array        # forks: the line's side of the road per sample, as the range of x it may use
+var _x_hi: PackedFloat32Array        # (both empty on a track without forks)
 
 var _rng := RandomNumberGenerator.new()
 var _phase_a: float = 0.0
@@ -98,12 +129,42 @@ var _plan: Array[PackedFloat64Array] = [PackedFloat64Array(), PackedFloat64Array
 var _plan_for: Array = []            # the knobs those plans were made with
 var _plan_lo: float = 0.0            # part of a sample in which a cached plan is exact
 var _plan_hi: float = 1.0
+# forks
+var _forked: bool = false            # track has forks
+var _laps: Array[LapPlan] = []       # the analysis of every lap: [0] the main lap, [1 + i] the alt lap of fork i (empty without forks)
+var _route_fork: TrackFork = null    # the fork whose alt lap the route is; null: the main lap
+var _at_fork: TrackFork = null       # the fork the kart is at: from CHOOSE_AHEAD before its split to FORK_TAIL after its merge
+var _settled: bool = false           # at that fork the branch is no longer a choice: the route is the lap the kart is on
+var _alt_pickups: Array = []         # per fork: the batteries along its alt lap (set_route_pickups)
+
+
+## The analysis of one lap and its speed plans, as a bundle: what the driver swaps when
+## its route changes. The arrays are the ones the driver works with while that lap is
+## its route (packed arrays are shared, not copied).
+class LapPlan extends RefCounted:
+	var n: int = 0
+	var ds: float = 1.0
+	var line: PackedFloat32Array
+	var avail: PackedFloat32Array
+	var kpath: PackedFloat32Array
+	var kplan: PackedFloat32Array
+	var gap_ahead: PackedFloat32Array
+	var turn_rem: PackedFloat32Array
+	var turn_ok: PackedByteArray
+	var open: PackedByteArray
+	var x_lo: PackedFloat32Array
+	var x_hi: PackedFloat32Array
+	var plan: Array[PackedFloat64Array] = []
+	var plan_for: Array = []
+	var plan_lo: float = 0.0
+	var plan_hi: float = 1.0
 
 
 ## track may be null: set it later and call prepare() (or analyse()) before update().
 func _init(p_kart: Kart, p_track: TrackPath, p_skill: float = 0.7, p_seed: int = 1) -> void:
 	kart = p_kart
 	track = p_track
+	route = p_track
 	skill = clampf(p_skill, 0.0, 1.0)
 	reset(p_seed)
 	if track != null:
@@ -111,8 +172,8 @@ func _init(p_kart: Kart, p_track: TrackPath, p_skill: float = 0.7, p_seed: int =
 
 
 ## Back to a newly made driver with this seed: every knob at its value for the skill,
-## the random numbers from their start, nothing remembered from the last race. The
-## track analysis is kept; call prepare() after setting knobs.
+## the random numbers from their start, nothing remembered from the last race, the
+## route the main lap. The track analysis is kept; call prepare() after setting knobs.
 func reset(p_seed: int) -> void:
 	rng_seed = p_seed
 	_rng.seed = p_seed
@@ -129,6 +190,7 @@ func reset(p_seed: int) -> void:
 	drift_min_angle = lerpf(1.9, 1.7, skill)
 	drift_max_stage = 0 if skill < 0.15 else clampi(1 + int(skill * 2.6), 1, 3)
 	battery_reach = lerpf(2.0, 6.0, skill)
+	alt_share = lerpf(0.3, 0.7, skill)
 	drift_greed = lerpf(0.0, 0.7, skill)
 	drift_rest = lerpf(1.6, 0.0, skill)
 	use_overdrive = true
@@ -158,10 +220,17 @@ func reset(p_seed: int) -> void:
 	_hop_side = 0.0
 	_since_drift = 99.0
 	_bend_spent = false
+	_alt_pickups = []
+	_at_fork = null
+	_settled = false
+	if _forked and not _laps.is_empty():
+		_use_route(null)
+	else:
+		route = track
 
 
 ## Analyses the track unless that has been done for exactly this track, kart radius and
-## set of knobs (the ones analyse() reads).
+## set of knobs (the ones analyse() reads). On a track with forks that is every lap.
 func prepare() -> void:
 	if track != null and _analysed_for != _analysis_inputs():
 		analyse()
@@ -173,12 +242,26 @@ func _analysis_inputs() -> Array:
 
 ## Batteries the AI may steer for: Array of Dictionary {s, x} (extra keys are ignored;
 ## an entry with "available": false is skipped). The list is kept by reference, so the
-## race can flip "available" in place.
+## race can flip "available" in place. On a track with forks this is the main lap's
+## list.
 func set_pickups(list: Array) -> void:
 	_pickups = list
 
 
-## Optional: other karts to avoid running into from behind (anything with s, x, speed).
+## The same for the alt lap of fork `fork_index` (s and x on that lap): what the driver
+## steers for while that lap is its route. It should hold the batteries of the alt
+## branch and those of the road the two laps share (at their alt-lap s), and none of
+## the main branch.
+func set_route_pickups(fork_index: int, list: Array) -> void:
+	if fork_index < 0:
+		return
+	while _alt_pickups.size() <= fork_index:
+		_alt_pickups.append([])
+	_alt_pickups[fork_index] = list
+
+
+## Optional: other karts to avoid running into from behind (anything with s, x, speed;
+## on a track with forks also track and pos, as a Kart has: s and x are on that lap).
 func set_rivals(karts: Array) -> void:
 	_rivals = karts
 
@@ -188,13 +271,36 @@ func set_rivals(karts: Array) -> void:
 # ---------------------------------------------------------------------------
 
 ## Re-reads the track and the knobs. Call again after changing line_width, edge_safety
-## or the kart's tuning.
+## or the kart's tuning. A track with forks has a lap more per fork: all are analysed
+## here, once, and the route is the main lap afterwards.
 func analyse() -> void:
-	analyses += 1
 	_analysed_for = _analysis_inputs()
+	_forked = not track.forks.is_empty()
+	_laps.clear()
+	_route_fork = null
+	_at_fork = null
+	_settled = false
+	route = track
+	_x_lo = PackedFloat32Array()
+	_x_hi = PackedFloat32Array()
+	_analyse_lap(track, null)
+	if not _forked:
+		return
+	_laps.append(_stash(LapPlan.new()))
+	for f: TrackFork in track.forks:
+		_plan = [PackedFloat64Array(), PackedFloat64Array()]
+		_analyse_lap(f.alt, f)
+		_laps.append(_stash(LapPlan.new()))
+	_load(_laps[0])
+
+
+# Analyses one lap into the working arrays. `fork` is the fork whose alt lap this is
+# (null: the main lap).
+func _analyse_lap(lap: TrackPath, fork: TrackFork) -> void:
+	analyses += 1
 	_plan_for = []
-	_n = track.count
-	_ds = track.ds
+	_n = lap.count
+	_ds = lap.ds
 	var n := _n
 	var radius := kart.tuning.radius if kart != null else 1.1
 
@@ -203,7 +309,7 @@ func analyse() -> void:
 	kcum.resize(n + 1)
 	kcum[0] = 0.0
 	for i in n:
-		kcum[i + 1] = kcum[i] + track.curv_yaw[i]
+		kcum[i + 1] = kcum[i] + lap.curv_yaw[i]
 
 	# gaps and missing rails
 	_open = PackedByteArray()
@@ -213,16 +319,16 @@ func analyse() -> void:
 	var raw_avail := PackedFloat32Array()
 	raw_avail.resize(n)
 	for i in n:
-		var is_road := track.surface[i] != 0
-		var open := is_road and (track.wall_l[i] == 0 or track.wall_r[i] == 0)
+		var is_road := lap.surface[i] != 0
+		var open := is_road and (lap.wall_l[i] == 0 or lap.wall_r[i] == 0)
 		_open[i] = 1 if open else 0
 		var margin := edge_safety if open else 0.6
-		raw_avail[i] = maxf(track.half_width[i] - radius - margin, 0.0)
+		raw_avail[i] = maxf(lap.half_width[i] - radius - margin, 0.0)
 	var dist := 1.0e6
 	for pass_i in 2:
 		for k in n:
 			var i := n - 1 - k
-			if track.surface[i] == 0:
+			if lap.surface[i] == 0:
 				dist = 0.0
 			else:
 				dist += _ds
@@ -238,6 +344,30 @@ func analyse() -> void:
 		for d in range(3, win + 1, 3):
 			m = minf(m, raw_avail[(i + d) % n])
 		_avail[i] = m
+
+	# forks: the side of the road this lap's line keeps to, into and out of each fork
+	var sided := false
+	var lo_raw := PackedFloat32Array()
+	var hi_raw := PackedFloat32Array()
+	if _forked:
+		var spans := _fork_sides(lap, fork)
+		sided = true
+		# the line is smoothed over 18 m either side below: held to the narrowest range
+		# within that reach before the smoothing, it is inside the range after it
+		var reach := int(18.0 / _ds) + 1
+		lo_raw = _x_lo.duplicate()
+		hi_raw = _x_hi.duplicate()
+		for span: Vector2i in spans:
+			for q in range(span.x - reach, span.y + reach + 1):
+				var i := posmod(q, n)
+				var lo := _x_lo[i]
+				var hi := _x_hi[i]
+				for d in range(-reach, reach + 1):
+					var j := posmod(q + d, n)
+					lo = maxf(lo, _x_lo[j])
+					hi = minf(hi, _x_hi[j])
+				lo_raw[i] = lo
+				hi_raw[i] = maxf(hi, lo)
 
 	# racing line
 	var raw_line := PackedFloat32Array()
@@ -257,9 +387,14 @@ func analyse() -> void:
 		if behind < 20.0:
 			calm = 0.0
 		raw_line[i] = _avail[i] * line_width * amount * calm
+		if sided:
+			raw_line[i] = clampf(raw_line[i], lo_raw[i], hi_raw[i])
 	_line = _smooth(_smooth(raw_line, int(9.0 / _ds)), int(9.0 / _ds))
 	for i in n:
 		_line[i] = clampf(_line[i], -_avail[i], _avail[i])
+	if sided:
+		for i in n:
+			_line[i] = clampf(_line[i], _x_lo[i], maxf(_x_hi[i], _x_lo[i]))
 
 	# curvature of the line itself: k / (1 + k x) - x''
 	_kpath = PackedFloat32Array()
@@ -294,7 +429,7 @@ func analyse() -> void:
 		for k in n:
 			var i := n - 1 - k
 			var kp := _kpath[i]
-			if absf(kp) >= drift_curv and track.surface[i] != 0:
+			if absf(kp) >= drift_curv and lap.surface[i] != 0:
 				if signf(kp) != sgn:
 					rem = 0.0
 					ok = 1
@@ -314,6 +449,229 @@ func analyse() -> void:
 			var p := (i - 1 + n) % n
 			if _turn_rem[i] > 0.0 and _turn_rem[p] > 0.0 and signf(_kpath[i]) == signf(_kpath[p]) and _turn_ok[p] == 0:
 				_turn_ok[i] = 0
+
+
+# Forks: fills _x_lo / _x_hi, the range of x this lap's line may use at each sample (the
+# whole road wherever no fork is near). `fork`: the fork whose alt lap `lap` is; null:
+# the main lap, which has a side at every fork of the track.
+#
+# A kart is on the lap on whose road it has more room, so between the split and the
+# gore (and between the join and the merge) the line between the two roads runs half-way
+# between their centre lines. This lap's line stays FORK_KEEP inside it. Before the
+# split it moves over to its side of the trunk, and after the merge it gets the whole
+# road back, gradually both times: the two streams of karts part and come together side
+# by side. Returns the stretches that have a side, as sample numbers (first, last; they
+# may run below 0 or beyond the lap's count: the lap is closed).
+func _fork_sides(lap: TrackPath, fork: TrackFork) -> Array[Vector2i]:
+	var n := lap.count
+	_x_lo = PackedFloat32Array()
+	_x_lo.resize(n)
+	_x_hi = PackedFloat32Array()
+	_x_hi.resize(n)
+	for i in n:
+		_x_lo[i] = -lap.half_width[i]
+		_x_hi[i] = lap.half_width[i]
+	var spans: Array[Vector2i] = []
+	if fork != null:
+		spans.append_array(_fork_side(lap, track, fork, true))
+	else:
+		for f: TrackFork in track.forks:
+			spans.append_array(_fork_side(lap, f.alt, f, false))
+	return spans
+
+
+# One fork's part of _fork_sides. `other` is the lap through the other branch. Between
+# the gore and the join the lap has its road to itself: the two stretches with a side
+# are the way in (to the gore) and the way out (from the join).
+func _fork_side(lap: TrackPath, other: TrackPath, f: TrackFork, on_alt: bool) -> Array[Vector2i]:
+	var n := lap.count
+	var ds := lap.ds
+	var inner := float(-f.side if on_alt else f.side)        # the side the other branch is on
+	var gore := f.gore_alt if on_alt else f.gore_main
+	var join := f.join_alt if on_alt else f.join_main
+	var merge := f.merge_alt if on_alt else f.merge_main
+	var i0 := int(floor((f.split_s - FORK_APPROACH) / ds))
+	var i1 := int(ceil((merge + FORK_EXIT) / ds))
+	for q in range(i0, i1 + 1):
+		var i := posmod(q, n)
+		var s := q * ds
+		var hw := lap.half_width[i]
+		var lim := hw                                        # x * inner may be at most this
+		if s < f.split_s:
+			lim = lerpf(hw, -FORK_KEEP, clampf((s - (f.split_s - FORK_APPROACH)) / FORK_APPROACH, 0.0, 1.0))
+		elif s < gore or (s >= join and s < merge):
+			var pr := other.project(lap.pos[i], f.to_main(s) if on_alt else f.to_alt(s))
+			lim = minf(0.5 * absf(pr.y) - FORK_KEEP, hw)
+		elif s >= merge:
+			lim = lerpf(-FORK_KEEP, hw, clampf((s - merge) / FORK_EXIT, 0.0, 1.0))
+		if inner > 0.0:
+			_x_hi[i] = minf(_x_hi[i], lim)
+		else:
+			_x_lo[i] = maxf(_x_lo[i], -lim)
+	return [Vector2i(i0, int(ceil(gore / ds))), Vector2i(int(floor(join / ds)), i1)]
+
+
+# The working analysis into a bundle, and a bundle back into the working arrays.
+func _stash(b: LapPlan) -> LapPlan:
+	b.n = _n
+	b.ds = _ds
+	b.line = _line
+	b.avail = _avail
+	b.kpath = _kpath
+	b.kplan = _kplan
+	b.gap_ahead = _gap_ahead
+	b.turn_rem = _turn_rem
+	b.turn_ok = _turn_ok
+	b.open = _open
+	b.x_lo = _x_lo
+	b.x_hi = _x_hi
+	b.plan = _plan
+	b.plan_for = _plan_for
+	b.plan_lo = _plan_lo
+	b.plan_hi = _plan_hi
+	return b
+
+
+func _load(b: LapPlan) -> void:
+	_n = b.n
+	_ds = b.ds
+	_line = b.line
+	_avail = b.avail
+	_kpath = b.kpath
+	_kplan = b.kplan
+	_gap_ahead = b.gap_ahead
+	_turn_rem = b.turn_rem
+	_turn_ok = b.turn_ok
+	_open = b.open
+	_x_lo = b.x_lo
+	_x_hi = b.x_hi
+	_plan = b.plan
+	_plan_for = b.plan_for
+	_plan_lo = b.plan_lo
+	_plan_hi = b.plan_hi
+
+
+# Makes the alt lap of `f` (null: the main lap) the route: its analysis and its speed
+# plans become the working ones, and what the plans of the old route have learnt is kept.
+func _use_route(f: TrackFork) -> void:
+	if f == _route_fork:
+		return
+	_stash(_laps[0 if _route_fork == null else 1 + _route_fork.index])
+	_route_fork = f
+	route = track if f == null else f.alt
+	_load(_laps[0 if f == null else 1 + f.index])
+
+
+# The fork the kart, on the main lap at s, is at: from CHOOSE_AHEAD before its split to
+# FORK_TAIL after its merge. For a fork that comes soon after the line that begins
+# before the line, at the end of the lap before.
+func _fork_near(s: float) -> TrackFork:
+	for f: TrackFork in track.forks:
+		var from := f.split_s - CHOOSE_AHEAD
+		if (s >= from and s < f.merge_main + FORK_TAIL) or (from < 0.0 and s >= from + track.length):
+			return f
+	return null
+
+
+# s (on the main lap) as the fork f counts it: from the line of the lap on which the
+# fork is driven, so negative for a kart that is coming up to it before the line.
+func _fork_s(s: float, f: TrackFork) -> float:
+	return s - track.length if s >= f.merge_main + FORK_TAIL else s
+
+
+# A start: the route is the lap the kart is on, and every fork is still to be chosen.
+func _begin() -> void:
+	_use_route(kart.fork)
+	_at_fork = null
+	_settled = false
+
+
+# A respawn: the route is the lap the kart is on, and at a fork that is settled.
+func _adopt() -> void:
+	var kf := kart.fork
+	_use_route(kf)
+	_at_fork = kf if kf != null else _fork_near(kart.s)
+	_settled = _at_fork != null
+
+
+# Forks, every tick: which lap is the route?
+#   Coming up to a split (CHOOSE_AHEAD before it) a branch is chosen. A driver that
+#   finds itself at a fork past the split (it has only just taken the kart over) has
+#   no choice to make: it is on the lap the kart is on.
+#   From the gore on, and whenever the choice has been given up (update(), _gives_up),
+#   the route is the lap the kart is on.
+#   After the merge the route stays what it was for FORK_TAIL metres, then it is the
+#   main lap.
+func _follow_route() -> void:
+	var k := kart
+	var kf := k.fork
+	if kf == null:
+		var f := _fork_near(k.s)
+		if f == null:
+			_at_fork = null
+			_settled = false
+			_use_route(null)
+			return
+		var at := _fork_s(k.s, f)
+		if f != _at_fork:
+			_at_fork = f
+			_settled = false
+			# the lap the fork is driven on: the next one, for a kart still before the line
+			var lap := k.lap + 1 if at < 0.0 else k.lap
+			_use_route(f if at < f.split_s and _hash01(rng_seed, lap, f.index) < alt_share else null)
+		if at >= f.merge_main - 1.0:
+			return                                   # past the merge: as it came
+		if at >= f.gore_main:
+			_settled = true
+	else:
+		if kf != _at_fork:
+			_at_fork = kf
+			_settled = true
+		if k.s >= kf.gore_alt:
+			_settled = true
+	if _settled and k.track != route:
+		_use_route(kf)
+
+
+# The route is not the lap the kart is on, and the gore is still ahead: is the route's
+# branch out of reach? (s_r, x_r) is the kart on the route, v its speed. It is, when the
+# gore is closer than FORK_COMMIT seconds, or when the kart is further from its side of
+# the fork than it can get in the road that is left: across at FORK_CROSS_RATE and
+# straight again, from the sideways speed it has now.
+func _gives_up(s_r: float, x_r: float, v: float) -> bool:
+	var f := _at_fork
+	var on_alt := _route_fork != null
+	if s_r >= (f.merge_alt if on_alt else f.merge_main) + FORK_TAIL:
+		s_r -= route.length                          # before the line, coming up to a fork just after it
+	var left := (f.gore_alt if on_alt else f.gore_main) - s_r
+	var vv := maxf(v, 8.0)
+	if left <= vv * FORK_COMMIT:
+		return true
+	var q := maxf(s_r, f.split_s)
+	var over := x_r - _lerp_arr(_x_hi, q)            # too far right by this much...
+	var under := _lerp_arr(_x_lo, q) - x_r           # ...or too far left
+	var need := maxf(maxf(over, under), 0.0)
+	if need <= 0.3:
+		return false
+	# sideways speed toward its side, and the time to cover `need` and be straight again
+	var toward := kart.vel.dot(route.right_at(s_r)) * (-1.0 if over > under else 1.0)
+	var a := vv * FORK_CROSS_RATE
+	var time: float
+	if toward <= 0.0:
+		time = -toward / a + 2.0 * sqrt((need + toward * toward / (2.0 * a)) / a)
+	elif toward * toward >= 2.0 * a * need:
+		time = need / toward
+	else:
+		time = (2.0 * sqrt(a * need + toward * toward * 0.5) - toward) / a
+	return left < vv * (FORK_REACT + time)
+
+
+static func _hash01(a: int, b: int, c: int) -> float:
+	var v := (a * 73856093) ^ (b * 19349663) ^ (c * 83492791)
+	v = (v ^ (v >> 15)) * 2246822519
+	v = (v ^ (v >> 13)) * 3266489917
+	v = v ^ (v >> 16)
+	return float(v & 0xffffff) / 16777216.0
 
 
 func _window(cum: PackedFloat64Array, a: int, b: int) -> float:
@@ -364,7 +722,8 @@ func _idx(s: float) -> int:
 	return posmod(int(floorf(s / _ds)), _n)
 
 
-## Racing line (metres from the centre line) at s, before per-kart offsets.
+## Racing line (metres from the centre line) at s, before per-kart offsets: of the
+## route, at the route's s.
 func line_at(s: float) -> float:
 	return _lerp_arr(_line, s)
 
@@ -386,6 +745,11 @@ func update(dt: float) -> void:
 		_steer = 0.0
 		_stuck = 0.0
 		_was_locked = _was_locked or k.control_locked
+		if _forked:
+			if k.control_locked:
+				_begin()
+			else:
+				_adopt()
 		return
 	if _was_locked:
 		# rocket start: the better the driver, the more often it gets the timing right
@@ -394,9 +758,23 @@ func update(dt: float) -> void:
 			k.apply_start_boost()
 	var t := k.tuning
 	var v := k.speed
+	# where the kart is on the route: s and kx
 	var s := k.s
+	var kx := k.x
+	if _forked:
+		_follow_route()
+		if k.track != route:
+			var pr := route.project(k.pos, _route_fork.to_alt(k.s) if k.fork == null else k.fork.to_main(k.s))
+			s = pr.x
+			kx = pr.y
+			var past_merge := k.fork == null and _fork_s(k.s, _at_fork) >= _at_fork.merge_main - 1.0
+			if not past_merge and _gives_up(s, kx, v):
+				_settled = true
+				_use_route(k.fork)
+				s = k.s
+				kx = k.x
 	var i := _idx(s)
-	var fr := track.frame_at(s)
+	var fr := route.frame_at(s)
 	var fwd_t := -fr.basis.z
 	var right_t := fr.basis.x
 	var gap := _gap_ahead[i]
@@ -429,9 +807,13 @@ func update(dt: float) -> void:
 	var calm := smoothstep(20.0, _GAP_CLEAR, gap)
 	var x_t := _lerp_arr(_line, s_t)
 	x_t += (lane_bias + wobble * (sin(s * 0.021 + _phase_a) + 0.6 * sin(s * 0.047 + _phase_b))) * calm
-	x_t = _aim_for_pickup(s, x_t, avail, look)
-	x_t = _avoid_rivals(s, x_t)
+	x_t = _aim_for_pickup(s, kx, x_t, avail, look)
+	x_t = _avoid_rivals(s, kx, x_t)
 	x_t = clampf(x_t, -avail, avail)
+	if _forked:
+		# nothing (a battery, a rival, its own weaving) takes it across to the other branch
+		var lo := maxf(_lerp_arr(_x_lo, s), _lerp_arr(_x_lo, s_t))
+		x_t = clampf(x_t, lo, maxf(minf(_lerp_arr(_x_hi, s), _lerp_arr(_x_hi, s_t)), lo))
 	target_x = x_t
 
 	# ---- steering: pursue the target, feed the line's curvature forward ---------------------------
@@ -445,7 +827,7 @@ func update(dt: float) -> void:
 	if flat.length() > 6.0 and v > 0.0:
 		var dir := flat.normalized()
 		course = atan2(dir.dot(right_t), dir.dot(fwd_t))
-	var want := atan2(x_t - k.x, look)
+	var want := atan2(x_t - kx, look)
 	var drifting := k.drift_phase == Kart.PHASE_DRIFT
 	var hopping := k.drift_phase == Kart.PHASE_HOP
 	var k_ff := _lerp_arr(_kpath, s + maxf(v, 0.0) * (drift_anticipation if drifting else 0.12))
@@ -489,7 +871,7 @@ func update(dt: float) -> void:
 		# nearly at the next stage: hang on while the road itself still bends this way
 		if not hold_drift and drift_greed > 0.0 and k.drift_stage < drift_max_stage \
 				and k.drift_level - float(k.drift_stage) >= 1.0 - drift_greed:
-			var road_k := track.curv_yaw[j] * -float(k.drift_dir)
+			var road_k := route.curv_yaw[j] * -float(k.drift_dir)
 			hold_drift = road_k * maxf(v, 0.0) > slowest * 0.75 and _open[j] == 0 and gap > _GAP_CLEAR
 		# the path keeps coming round to the nose while the slide unwinds: let go that
 		# long before the line bends the other way
@@ -499,7 +881,7 @@ func update(dt: float) -> void:
 		# fully out, let go while there is still room to steer away
 		if hold_drift and steer * float(k.drift_dir) <= -0.98:
 			var inward := maxf(v, 0.0) * sin(course) * float(k.drift_dir)
-			var room := track.half_width_at(s) - t.radius - k.x * float(k.drift_dir)
+			var room := route.half_width_at(s) - t.radius - kx * float(k.drift_dir)
 			if inward > 1.5 and room < inward * 0.35 + 0.6:
 				hold_drift = false
 		# a lesser driver cashes in as soon as its best stage is reached
@@ -523,9 +905,9 @@ func update(dt: float) -> void:
 		# until then the kart goes straight on while the road may already bend: where
 		# will that leave it?
 		var run := maxf(v, 0.0) * lead
-		var x_then := k.x + run * sin(course) + 0.5 * track.curv_yaw_at(s + run * 0.5) * run * run
+		var x_then := kx + run * sin(course) + 0.5 * route.curv_yaw_at(s + run * 0.5) * run * run
 		if _turn_rem[j2] >= drift_min_angle and _turn_ok[j2] != 0 and (-1.0 if kp > 0.0 else 1.0) == d2 \
-				and absf(kp) * v > t.drift_rate(-1.0) * drift_need and absf(k.x) < avail + 0.5 \
+				and absf(kp) * v > t.drift_rate(-1.0) * drift_need and absf(kx) < avail + 0.5 \
 				and absf(x_then) < avail + 0.5:
 			hold_drift = true
 			_drift_hold = 0.0
@@ -662,24 +1044,29 @@ func _bends_away(s: float, dist: float, dir: int, v: float) -> bool:
 	return false
 
 
-# The target with a battery worth going for taken into account. `look` is how far ahead
-# the target is. Toward a battery that sits beside a rail the kart never crosses the
-# road more steeply than it could straighten out of in the room behind the battery
-# (crossing early and steeply is how karts meet the rail on the inside of the AC Wave).
-func _aim_for_pickup(s: float, x_line: float, avail: float, look: float) -> float:
-	if _pickups.is_empty():
+# The target with a battery worth going for taken into account. (s, kx) is the kart on
+# the route, `look` how far ahead the target is. Toward a battery that sits beside a
+# rail the kart never crosses the road more steeply than it could straighten out of in
+# the room behind the battery (crossing early and steeply is how karts meet the rail on
+# the inside of the AC Wave).
+func _aim_for_pickup(s: float, kx: float, x_line: float, avail: float, look: float) -> float:
+	var pickups := _pickups
+	if _route_fork != null:
+		# on a fork's alt lap: that lap's batteries
+		pickups = _alt_pickups[_route_fork.index] if _route_fork.index < _alt_pickups.size() else []
+	if pickups.is_empty():
 		return x_line
 	var best_d := 60.0
 	var best_x := 0.0
 	var best_slope := 1.0e6
 	var found := false
-	for p: Variant in _pickups:
+	for p: Variant in pickups:
 		var pd: Dictionary = p
 		if not bool(pd.get("available", true)):
 			continue
 		var ps: float = pd["s"]
 		var px: float = pd["x"]
-		var d := track.s_diff(ps, s)
+		var d := route.s_diff(ps, s)
 		if d < 1.0 or d >= best_d:
 			continue
 		if absf(px - x_line) > battery_reach:
@@ -692,9 +1079,9 @@ func _aim_for_pickup(s: float, x_line: float, avail: float, look: float) -> floa
 		# beside a rail: the steepest crossing the kart could still straighten out of
 		# before that rail; a battery it cannot get to that way is left alone
 		var slope := 1.0e6
-		var dx := px - kart.x
-		if dx * px > 0.0 and track.has_wall(ps, 1 if px > 0.0 else -1):
-			var room := maxf(track.half_width[j] - kart.tuning.radius - absf(px), 0.2)
+		var dx := px - kx
+		if dx * px > 0.0 and route.has_wall(ps, 1 if px > 0.0 else -1):
+			var room := maxf(route.half_width[j] - kart.tuning.radius - absf(px), 0.2)
 			slope = tan(minf(sqrt(2.0 * kart.tuning.steer_rate_high * room / maxf(kart.speed, 10.0)), 1.0))
 			if absf(dx) - d * slope > 1.2:
 				continue
@@ -706,11 +1093,15 @@ func _aim_for_pickup(s: float, x_line: float, avail: float, look: float) -> floa
 		return x_line
 	var w := 1.0 - smoothstep(30.0, 60.0, best_d)
 	var x_bat := clampf(best_x, -avail - 0.4, avail + 0.4)
-	x_bat = kart.x + clampf(x_bat - kart.x, -look * best_slope, look * best_slope)
+	x_bat = kx + clampf(x_bat - kx, -look * best_slope, look * best_slope)
 	return lerpf(x_line, x_bat, w)
 
 
-func _avoid_rivals(s: float, x_t: float) -> float:
+# (s, kx) is the kart on the route. On a track with forks a rival only counts where it
+# is on the route: one on another lap is placed on it by projection if it is near (on
+# the road the laps share, and where their roads overlap, that is beside the kart), and
+# left out if it is not.
+func _avoid_rivals(s: float, kx: float, x_t: float) -> float:
 	if _rivals.is_empty():
 		return x_t
 	var k := kart
@@ -725,14 +1116,23 @@ func _avoid_rivals(s: float, x_t: float) -> float:
 		var closing := k.speed - rv
 		if closing < 1.0:
 			continue                                 # not catching it: nothing to do
-		var d := track.s_diff(rs, s)
+		if _forked and r.track != route:
+			var rp: Vector3 = r.pos
+			if rp.distance_squared_to(k.pos) > RIVAL_NEAR * RIVAL_NEAR:
+				continue
+			var pr := route.project(rp, s)
+			if absf(pr.z) > RIVAL_HEIGHT:
+				continue
+			rs = pr.x
+			rx = pr.y
+		var d := route.s_diff(rs, s)
 		if d < 0.5 or d > 8.0 + closing * 0.9 or d >= best_d:
 			continue
-		if absf(rx - x_t) > 2.8 and absf(rx - k.x) > 2.8:
+		if absf(rx - x_t) > 2.8 and absf(rx - kx) > 2.8:
 			continue                                 # already clear of it
 		# pass on the side the kart is already on, or where there is more road
-		var side := 1.0 if k.x >= rx else -1.0
-		if absf(k.x - rx) < 0.4:
+		var side := 1.0 if kx >= rx else -1.0
+		if absf(kx - rx) < 0.4:
 			side = -1.0 if rx > 0.0 else 1.0
 		best_d = d
 		out = rx + side * 3.2

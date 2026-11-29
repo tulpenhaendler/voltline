@@ -11,6 +11,8 @@ extends RefCounted
 ##           behind, and it sets how often a computer kart gets to fire Overdrive.
 ##   rest    seconds it leaves every battery alone after an Overdrive of its own.
 ##   knobs   optional AIDriver properties set after construction ({name: value}).
+##           On a level with a fork "alt_share" (0..1) is how often the kart takes the
+##           alt branch; left out, it comes from the skill (0.3 to 0.7).
 ##
 ## The player's entry describes the autopilot that drives VOLT on the title screen,
 ## after the finish, and in automated runs; a human at the keys has the standard kart.

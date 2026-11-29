@@ -17,6 +17,12 @@ extends RefCounted
 ## throttle (0..1, default 1), drift (-1 left / +1 right: hold the drift button),
 ## stage (let go once this drift stage is reached; without it, at s1).
 ##
+## Forks (DESIGN.md section 12): `track` is the main lap, and s0, s1 are main-lap metres
+## (Kart.lap_s) whichever branch the kart is on, so a lane held into a split takes the
+## kart onto the branch on that side. A step that carries "fork": i only applies while
+## the kart is on the alt lap of track.forks[i], and its s0, s1 and lane are that lap's.
+## The road (frames, bends) is read from the lap the kart is on.
+##
 ## A drift step presses the button at s0 with the stick over to that side. The kart
 ## hops, and its path only turns in about 0.4 s later (Kart, DESIGN.md section 6): put
 ## s0 that far before the bend.
@@ -29,7 +35,7 @@ var steer_gain: float = 3.0          ## 1/s on the angle to the lane point ahead
 var drift_gain: float = 2.2
 var corner_share: float = 0.85       ## share of the kart's steering rate a bend may use before it lifts
 var overdrive_from: float = -1.0     ## >= 0: press Overdrive when the meter is full and s is past this point of lap 1
-var overdrive_blocked: Array[Vector2] = []   ## [s0, s1] stretches where it will not press it
+var overdrive_blocked: Array[Vector2] = []   ## [s0, s1] stretches (lap metres) where it will not press it
 
 # what it did, for tests
 var drift_releases: Array = []       ## [{s, stage}] every time it let go of a drift
@@ -56,6 +62,13 @@ func update(_dt: float) -> void:
 	var t := k.tuning
 	var s := k.s
 	var v := maxf(k.speed, 0.0)
+	# with forks: the road is the lap the kart is on, the script is in main-lap metres
+	var road := track
+	var lap_s := s
+	var forked := not track.forks.is_empty()
+	if forked:
+		road = k.track
+		lap_s = k.lap_s
 
 	# the instruction for this stretch
 	var lane := default_lane
@@ -64,7 +77,13 @@ func update(_dt: float) -> void:
 	var step_index := -1
 	for i in steps.size():
 		var st: Dictionary = steps[i]
-		if s >= float(st["s0"]) and s < float(st["s1"]):
+		var at := lap_s
+		if st.has("fork"):
+			# a step of an alt lap: only there, and in that lap's own metres
+			if not forked or k.fork == null or k.fork.index != int(st["fork"]):
+				continue
+			at = s
+		if at >= float(st["s0"]) and at < float(st["s1"]):
 			lane = float(st.get("lane", default_lane))
 			throttle = float(st.get("throttle", 1.0))
 			if st.has("drift") and int(_drift_done.get(i, -1)) != k.lap:
@@ -73,7 +92,7 @@ func update(_dt: float) -> void:
 			break
 
 	# where the nose and the course point, relative to the road (+ = to the right)
-	var fr := track.frame_at(s)
+	var fr := road.frame_at(s)
 	var fwd_t := -fr.basis.z
 	var right_t := fr.basis.x
 	var nose := atan2(k.heading.dot(right_t), k.heading.dot(fwd_t))
@@ -84,7 +103,7 @@ func update(_dt: float) -> void:
 		course = atan2(dir.dot(right_t), dir.dot(fwd_t))
 	var look := clampf(v * 0.45, 8.0, 24.0)
 	var want := atan2(lane - k.x, look)
-	var bend := -track.curv_yaw_at(s + v * 0.2)          # 1/m, + = the road bends right
+	var bend := -road.curv_yaw_at(s + v * 0.2)           # 1/m, + = the road bends right
 
 	var steer := 0.0
 	var hold := false
@@ -101,7 +120,7 @@ func update(_dt: float) -> void:
 			done = k.drift_stage >= target_stage
 		if done:
 			hold = false
-			drift_releases.append({"s": s, "stage": k.drift_stage})
+			drift_releases.append({"s": lap_s, "stage": k.drift_stage})
 			if step_index >= 0:
 				_drift_done[step_index] = k.lap
 	elif want_drift != 0 and k.grounded and (k.drift_phase == Kart.PHASE_HOP or not k.in_drift):
@@ -121,7 +140,7 @@ func update(_dt: float) -> void:
 	if k.drift_dir == 0 and want_drift == 0:
 		var tightest := 0.0
 		for d in range(0, 40, 4):
-			tightest = maxf(tightest, absf(track.curv_yaw_at(s + d)))
+			tightest = maxf(tightest, absf(road.curv_yaw_at(s + d)))
 		if tightest > 1.0e-4:
 			var v_max := t.steer_rate_high * corner_share / tightest
 			if v > v_max + 1.0:
@@ -136,7 +155,7 @@ func update(_dt: float) -> void:
 			and k.grounded and k.progress >= overdrive_from:
 		press = true
 		for span in overdrive_blocked:
-			if s >= span.x and s < span.y:
+			if lap_s >= span.x and lap_s < span.y:
 				press = false
 	if press:
 		overdrive_presses += 1
