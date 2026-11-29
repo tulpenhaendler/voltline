@@ -175,6 +175,40 @@ func strokes(quads: Array, xf: Transform3D) -> void:
 				xf * Vector3(q[2].x, q[2].y, 0.0), xf * Vector3(q[3].x, q[3].y, 0.0))
 
 
+## Lettering in the current colour (StrokeFont: Latin, digits, arrows and the signage
+## characters; anything else is skipped like a space): the strokes of `text` as flat quads
+## in the XY plane of `xf`, x to the right and y up, the baseline at y = 0 and the
+## alignment point at the origin, with no outline. `height` is the cap height (and the em
+## of a hanzi); `thickness` is the stroke width, by default StrokeFont.WEIGHT times the
+## height (WEIGHT_HANZI where the text has no Latin letters or digits, about 0.085 for a
+## mixed line). Returns the width of the text. Put it a few centimetres in front of the
+## board it is written on, and pick the glow level by size: 6-7 for neon strokes, 2-3 for
+## painted lettering.
+func text(text_: String, xf: Transform3D, height: float, thickness: float = -1.0,
+		align: int = StrokeFont.ALIGN_CENTER, tracking: float = 0.0) -> float:
+	if thickness <= 0.0:
+		thickness = height * default_weight(text_)
+	strokes(StrokeFont.quads(text_, height, thickness, align, tracking), xf)
+	return StrokeFont.measure(text_, height, tracking)
+
+
+## The stroke width (as a share of the height) that suits `text_`: StrokeFont.WEIGHT for
+## Latin, WEIGHT_HANZI for a text of signage characters only, 0.085 for a mix.
+static func default_weight(text_: String) -> float:
+	var latin := false
+	var hanzi := false
+	for ch in text_:
+		if ch == " ":
+			continue
+		if ch.unicode_at(0) >= 0x2E80:
+			hanzi = true
+		else:
+			latin = true
+	if hanzi and latin:
+		return 0.085
+	return StrokeFont.WEIGHT_HANZI if hanzi else StrokeFont.WEIGHT
+
+
 # ---------------------------------------------------------------------------
 # solids
 # ---------------------------------------------------------------------------

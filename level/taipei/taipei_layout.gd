@@ -66,7 +66,6 @@ const SECTIONS: Array = [
 const ALT_MARK := "lantern_skyway"
 const ALT_NAME := "Lantern Skyway"
 
-const FORK_SCRIPT := "res://core/track_fork.gd"
 
 const KIND_CELL := 0
 const KIND_POWER := 1
@@ -147,7 +146,7 @@ static func lap() -> Dictionary:
 	return _cache
 
 
-## The main lap (through Market Street), with its fork linked when TrackFork exists.
+## The main lap (through Market Street), with its fork linked (track().forks[0]).
 static func track() -> TrackPath:
 	return lap()["track"]
 
@@ -157,12 +156,11 @@ static func alt_track() -> TrackPath:
 	return lap()["alt"]
 
 
-## The fork (a TrackFork, DESIGN.md section 12), or null while the class is not there.
-static func fork() -> RefCounted:
-	var forks: Variant = track().get("forks")
-	if forks is Array and not (forks as Array).is_empty():
-		return (forks as Array)[0]
-	return null
+## The fork (DESIGN.md section 12): Market Street is on the main lap, the Lantern Skyway
+## on fork().alt.
+static func fork() -> TrackFork:
+	var forks: Array = track().forks
+	return forks[0] if not forks.is_empty() else null
 
 
 ## Where the set pieces begin and end on the main lap, name -> s in metres, in lap order:
@@ -234,8 +232,7 @@ static func _build(p: Dictionary, alt: bool) -> Dictionary:
 # TrackFork measures the split, the gores and the merge from the two laps, marks the
 # inner edges of the overlap zones soft and hangs the fork on the main lap.
 static func _link(main: TrackPath, alt: TrackPath) -> void:
-	if ResourceLoader.exists(FORK_SCRIPT):
-		load(FORK_SCRIPT).call("link", main, alt)
+	TrackFork.link(main, alt)
 
 
 # ---------------------------------------------------------------------------

@@ -4,8 +4,7 @@ extends SceneTree
 ## the placements, and a point-mass jump over the skyway's gap.
 ##
 ## The fork's geometry (split, gores, joins, merge) is measured here from the two laps,
-## with the design tool's functions; what needs TrackFork itself runs only when
-## core/track_fork.gd is in the tree.
+## with the design tool's functions, and compared with what TrackFork.link() found.
 
 const Report := preload("res://level/tools/taipei_report.gd")
 
@@ -974,12 +973,8 @@ func _bank_into(t: TrackPath, s: float) -> float:
 
 # what only TrackFork can show: the linked fork on the main lap
 func _test_track_fork() -> void:
-	if not ResourceLoader.exists(TaipeiLayout.FORK_SCRIPT):
-		_check(TaipeiLayout.fork() == null, "fork() should be null while there is no TrackFork")
-		print("  TrackFork (core/track_fork.gd) is not in this tree: the checks of the linked fork were skipped")
-		return
 	var fork := TaipeiLayout.fork()
-	_check(fork != null, "TrackFork exists but fork() is null: the two laps were not linked")
+	_check(fork != null, "fork() is null: the two laps were not linked")
 	if fork == null or _fk.is_empty():
 		return
 	_check(fork.get("alt") == _alt, "the fork's alt lap is not alt_track()")

@@ -141,14 +141,9 @@ func _dress() -> void:
 func lap_of(item: Dictionary) -> TrackPath:
 	if not item.has("fork"):
 		return track
-	var forks: Variant = track.get(&"forks")
 	var index := int(item["fork"])
-	if forks is Array and index >= 0 and index < (forks as Array).size():
-		var fork: Variant = (forks as Array)[index]
-		if fork is Object:
-			var alt: Variant = (fork as Object).get(&"alt")
-			if alt is TrackPath:
-				return alt
+	if index >= 0 and index < track.forks.size():
+		return (track.forks[index] as TrackFork).alt
 	return track
 
 
