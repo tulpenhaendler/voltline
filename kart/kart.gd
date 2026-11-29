@@ -26,6 +26,14 @@ extends Node3D
 ## that a rail has knocked out of shape (its nose aimed back into the rail, or further
 ## sideways than a slide goes) is out of its slide instead: _knock_out() points the nose
 ## the way the kart now goes, so it drives off the rail, not back into it.
+##
+## Forks (DESIGN.md section 12). Where the road splits in two the level has two laps that
+## share the rest of the road: the main lap (lap_track) and the fork's alt lap. `track`
+## is the lap the kart is on now, and s, x, h are in ITS coordinates; lap_s is the same
+## place in main-lap metres, and progress and laps are counted in those. Which branch a
+## kart takes is decided by where it drives: in the stretches where the two roads
+## overlap it is on the lap on whose road it has more room (_follow_fork), a change that
+## moves nothing but the bookkeeping. On a track without forks none of this runs.
 
 signal drift_started(dir: int)
 signal drift_stage_changed(stage: int)               ## 1, 2, 3 (never 0, never more)
@@ -42,6 +50,7 @@ signal respawned
 # not in the original contract
 signal drift_ended(stage: int)                       ## stage that was cashed in (0 = nothing / cancelled)
 signal lap_completed(lap: int, lap_time: float)      ## lap = number of the lap just finished (1-based)
+signal lap_switched(fork: TrackFork, to_alt: bool)   ## the kart changed lap at a fork (emitted at the end of that tick; not by setup or a respawn's placement)
 
 const KIND_DRIFT := &"drift"
 const KIND_PAD := &"pad"
@@ -56,8 +65,16 @@ const PHASE_HOP := 1                 ## the hop after the drift button: directio
 const PHASE_DRIFT := 2               ## drifting (drift_dir is set): the slide angle grows to its target, then the arc
 const PHASE_UNWIND := 3              ## after a drift or a bare hop: the slide angle runs back to zero
 
+## forks
+const SWITCH_HYST := 0.1             ## m: a kart changes lap when it has this much more room on the other road (keep it under tuning.edge_margin)...
+const SWITCH_MIN := 0.02             ## ...or, where the two centre lines are closer than twice that, half their distance, but not less than this (see _more_room)
+const SWITCH_HEIGHT := 1.5           ## m: no change onto a road that is further than this above or below the kart
+const GORE_EASE_SLOPE := 0.2         ## a kart that overlaps a rail beginning at a gore is moved clear by at most this share of the distance it drives in the tick (and never faster than tuning.rail_ease_speed)
+
 # --- setup --------------------------------------------------------------------------
-var track: TrackPath
+var track: TrackPath                 ## the lap the kart is on now: lap_track, or between a split and its merge a fork's alt lap
+var lap_track: TrackPath             ## the main lap (what setup() was given)
+var fork: TrackFork = null           ## the fork whose alt lap the kart is on; null on the main lap
 var tuning: KartTuning = KartTuning.new():
 	set(value):
 		tuning = value
@@ -83,9 +100,10 @@ var in_overdrive: bool = false       ## held; acts on the rising edge
 var control_locked: bool = false     ## countdown: the kart ignores driving inputs
 
 # --- state (read-only for everyone else, except where noted) ------------------------------
-var s: float = 0.0
+var s: float = 0.0                   ## track coordinates on `track`
 var x: float = 0.0
 var h: float = 0.0
+var lap_s: float = 0.0               ## main-lap equivalent of s (== s on the main lap)
 var speed: float = 0.0               ## signed speed along the direction of travel, m/s (the nose's direction unless sliding)
 var top_speed: float = 40.0          ## current unboosted top speed (writable: handicaps)
 var grounded: bool = true
@@ -144,6 +162,10 @@ var _gap_s: float = 0.0              # a point inside the gap the kart fell into
 var _rail_side: int = 0              # side (-1 / +1) on which a rail stood beside the kart last tick, 0 = none
 var _rail_out: bool = false          # the kart is on the far side of that rail: it does not hold it
 var _rail_ease: bool = false         # it overlapped the rail when the rail began: being moved in gently
+var _soft_start: bool = false        # that rail began after a soft edge (the gore of a fork)
+var _forked: bool = false            # lap_track has forks
+var _switch_fork: TrackFork = null   # a change of lap this tick, to be signalled at its end
+var _switch_to_alt: bool = false
 var _laps_done: int = 0
 var _lap_start_clock: float = 0.0
 var _xf_prev: Transform3D = Transform3D.IDENTITY
@@ -158,6 +180,10 @@ var _xf_cur: Transform3D = Transform3D.IDENTITY
 ## every bit of race state. May be called again (restart).
 func setup(p_track: TrackPath, s0: float, x0: float) -> void:
 	track = p_track
+	lap_track = p_track
+	fork = null
+	_forked = not p_track.forks.is_empty()
+	_switch_fork = null
 	top_speed = tuning.top_speed
 	in_throttle = 0.0
 	in_brake = 0.0
@@ -184,6 +210,7 @@ func setup(p_track: TrackPath, s0: float, x0: float) -> void:
 	_lap_start_clock = 0.0
 	_place(track.wrap_s(s0), x0)
 	progress = track.s_diff(s, 0.0)
+	lap_s = s
 	lap = maxi(int(floor(progress / track.length)) + 1, 0)
 	if visuals_enabled and model == null:
 		_build_visuals()
@@ -239,6 +266,7 @@ func _place(s_new: float, x_new: float) -> void:
 	_rail_side = side if track.has_wall(s, side) else 0
 	_rail_out = false
 	_rail_ease = false
+	_soft_start = false
 	_xf_cur = _pose()
 	_xf_prev = _xf_cur
 	_apply_transform(_xf_cur)
@@ -298,6 +326,7 @@ func bump(world_impulse: Vector3) -> void:
 
 
 ## Manual reset: back onto the middle of the road, stopped, with the usual penalty.
+## The kart stays on the lap it is on (on a branch of a fork: on that branch).
 func respawn() -> void:
 	if track == null:
 		return
@@ -405,6 +434,8 @@ func tick(dt: float) -> void:
 	s = pr.x
 	x = pr.y
 	h = pr.z
+	if _forked:
+		s_old = _follow_fork(s_old)
 	var fr := track.frame_at(s)
 	var right_t := fr.basis.x
 	var up_new := fr.basis.y
@@ -441,6 +472,17 @@ func tick(dt: float) -> void:
 			# the rail starts here for this kart: which side of it is the kart on?
 			_rail_out = absf(x) > maxf(limit, half_w + t.edge_margin) + 0.01
 			_rail_ease = not _rail_out and absf(x) > limit + t.rail_snap
+			if _forked:
+				# A rail that begins after a soft edge is one side of the V at a gore, and
+				# it begins with no flare. A kart on the ground there came along the road:
+				# it is on this side of the rail however close to the point it is, and
+				# whatever of it overlaps the rail's line is eased clear, never moved in
+				# one step.
+				_soft_start = track.is_soft(s_old, sd)
+				if _soft_start:
+					if grounded:
+						_rail_out = false
+					_rail_ease = not _rail_out and absf(x) > limit
 		if not _rail_out and absf(x) > limit:
 			var pen := absf(x) - limit
 			var move := pen
@@ -448,6 +490,13 @@ func tick(dt: float) -> void:
 				# it was well into the rail's line when the rail began (it met the rail's
 				# plain end coming the wrong way): eased in, not moved in one step
 				move = minf(pen, t.rail_ease_speed * dt)
+				if _soft_start:
+					# ...and at a gore by no more than a share of its own motion, less what
+					# that motion already carries it toward the road: the point of the V
+					# turns a kart aside like a flare, at any speed, and a kart that is
+					# clearing the rail by itself is left alone
+					var own := maxf(-vel.dot(right_t) * float(sd), 0.0)
+					move = minf(pen, maxf(minf(t.rail_ease_speed, GORE_EASE_SLOPE * vel.length()) - own, 0.0) * dt)
 			var side_dir := right_t * float(sd)
 			pos -= side_dir * move
 			x -= move * sd
@@ -485,6 +534,12 @@ func tick(dt: float) -> void:
 
 	# ---- 6-7: ground, landing, falling ---------------------------------------------------------
 	var road := track.has_surface(s) and absf(x) <= half_w + t.edge_margin and not _rail_out
+	if _forked and grounded and not road and track.has_surface(s):
+		# Beyond a soft edge there is no drop: a kart on the ground stays on it (between
+		# the point of a gore and the first post of the rails the two roads are a
+		# hand's width apart). And one that the point of the V is easing onto this side
+		# has not left the road either.
+		road = track.is_soft(s, sd) or (_rail_ease and _soft_start)
 	var fell := false
 	if grounded:
 		if road:
@@ -521,7 +576,14 @@ func tick(dt: float) -> void:
 			fell = true
 
 	# ---- 8: progress and laps ---------------------------------------------------------------------
-	progress += track.s_diff(s, s_old)
+	if _forked:
+		# counted in main-lap metres, whichever lap the kart is on
+		var lap_before := lap_s
+		lap_s = s if fork == null else fork.to_main(s)
+		progress += lap_track.s_diff(lap_s, lap_before)
+	else:
+		progress += track.s_diff(s, s_old)
+		lap_s = s
 	speed = vel.dot(travel_dir())
 	slip = vel.dot(heading.cross(up_dir))
 	if fell:
@@ -530,6 +592,81 @@ func tick(dt: float) -> void:
 	_update_lap()
 	_xf_cur = _pose()
 	_apply_transform(_xf_cur)
+	if _switch_fork != null:
+		var changed := _switch_fork
+		_switch_fork = null
+		lap_switched.emit(changed, _switch_to_alt)
+
+
+# Forks: which lap is the kart on? Called right after it has moved and been projected
+# onto `track`, before the rails.
+#   On the main lap, in or next to an overlap zone of a fork: the alt lap, if the kart
+#   is on its branch there and has more room on it.
+#   On an alt lap: the main lap once it is off the branch (past the merge, or back
+#   before the split), and inside a zone when it has more room there.
+# "More room" is half_width - |x|, by a margin (_more_room) so that a kart on the line
+# between the two roads stays where it is.
+# A change keeps the world position, velocity and heading and replaces track, fork, s, x
+# and h; the points remembered on the old lap move with it and the rail memory is
+# cleared, so a rail on the new lap is met as one that begins here. Returns s_old in the
+# metres of the lap the kart is now on.
+func _follow_fork(s_old: float) -> float:
+	var to: TrackPath = null
+	var via: TrackFork = null
+	var pr := Vector3.ZERO
+	if fork == null:
+		for f: TrackFork in lap_track.forks:
+			if not f.main_in_zone(s):
+				continue
+			var pa := f.alt.project(pos, f.to_alt(s))
+			if f.alt_on_branch(pa.x) and _more_room(f.alt, pa):
+				to = f.alt
+				via = f
+				pr = pa
+			break
+	elif not fork.alt_on_branch(s):
+		to = lap_track
+		pr = lap_track.project(pos, fork.to_main(s))
+	elif fork.alt_in_zone(s):
+		var pm := lap_track.project(pos, fork.to_main(s))
+		if _more_room(lap_track, pm):
+			to = lap_track
+			pr = pm
+	if to == null:
+		return s_old
+	var moved := pr.x - s
+	_switch_fork = via if via != null else fork
+	_switch_to_alt = via != null
+	track = to
+	fork = via
+	s = pr.x
+	x = pr.y
+	h = 0.0 if grounded else pr.z
+	_left_s = track.wrap_s(_left_s + moved)
+	_gap_s = track.wrap_s(_gap_s + moved)
+	_rail_side = 0
+	_rail_out = false
+	_rail_ease = false
+	_soft_start = false
+	return track.wrap_s(s_old + moved)
+
+
+# Has the kart, which is at `pr` (s, x, h) on the lap `other`, more room on that road
+# than on the one it is on? By SWITCH_HYST; where the two centre lines have only just
+# parted (or have all but met) by half their distance, or the first metres of a split
+# would belong to neither lap; and by SWITCH_MIN at least, so that the last millimetres
+# between the laps decide nothing. That floor does not hold for a kart that is where
+# its own lap's rail would stand, beside a soft edge: at a split that is the kart
+# running along the trunk's rail, and the rail goes on along the other lap only.
+func _more_room(other: TrackPath, pr: Vector3) -> bool:
+	if absf(pr.z - h) > SWITCH_HEIGHT:
+		return false
+	var room := track.half_width_at(s) - absf(x)
+	var gain := other.half_width_at(pr.x) - absf(pr.y) - room
+	var margin := minf(0.5 * absf(pr.y - x), SWITCH_HYST)
+	if room >= tuning.radius or not track.is_soft(s, 1 if x > 0.0 else -1):
+		margin = maxf(margin, SWITCH_MIN)
+	return gain > margin
 
 
 func _drive(dt: float, throttle: float, brake: float, steer: float, drift_held: bool, drift_pressed: bool) -> void:
@@ -826,8 +963,19 @@ func _road_near(q: float) -> float:
 
 func _do_respawn(s_new: float) -> void:
 	var s_before := s
+	if fork != null and not fork.alt_on_branch(s_new):
+		# the place is on the shared road: there the kart is on the main lap
+		s_new = fork.to_main(s_new)
+		track = lap_track
+		fork = null
 	_place(s_new, 0.0)
-	progress += track.s_diff(s, s_before)
+	if _forked:
+		var lap_before := lap_s
+		lap_s = s if fork == null else fork.to_main(s)
+		progress += lap_track.s_diff(lap_s, lap_before)
+	else:
+		progress += track.s_diff(s, s_before)
+		lap_s = s
 	respawning = true
 	_respawn_left = tuning.respawn_time
 	_update_lap()
@@ -842,7 +990,7 @@ func _do_respawn(s_new: float) -> void:
 # timed once, the first time its end is reached. Lap 1 is timed from the moment the
 # controls unlock, so the lap times add up to the race time.
 func _update_lap() -> void:
-	var n := int(floor(progress / track.length))
+	var n := int(floor(progress / lap_track.length))
 	lap = maxi(n + 1, 0)
 	while n > _laps_done:
 		_laps_done += 1

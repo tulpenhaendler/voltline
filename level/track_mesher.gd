@@ -102,8 +102,9 @@ static func road(t: TrackPath) -> MeshInstance3D:
 		var ends := t.surface[j] == 0 or (not t.closed and i == intervals - 1)
 		var cross0 := _E if begins else (_L + _D if i % GRID_STEP == 0 else 0.0)
 		var cross1 := _E if ends else (_L + _D if j % GRID_STEP == 0 else 0.0)
-		var open_l := t.wall_l[i] == 0
-		var open_r := t.wall_r[i] == 0
+		# (an edge with nothing beyond it; a soft edge has the other branch of a fork there)
+		var open_l := t.wall_l[i] == TrackPath.WALL_NONE
+		var open_r := t.wall_r[i] == TrackPath.WALL_NONE
 		@warning_ignore("integer_division")
 		var dash := _L + _D if (i / GRID_STEP) % 2 == 0 else 0.0
 		# lateral stations: edge, band, lane, centre, lane, band, edge
@@ -183,7 +184,7 @@ static func rails(t: TrackPath) -> MeshInstance3D:
 		var prev := (i - 1 + n) % n
 		for side: int in [-1, 1]:
 			var flags := t.wall_l if side < 0 else t.wall_r
-			if flags[i] == 0:
+			if flags[i] != TrackPath.WALL_RAIL:
 				continue
 			var e0 := t.pos[i] + t.right[i] * ((t.half_width[i] + t.rail_out(i, side)) * side)
 			var e1 := t.pos[j] + t.right[j] * ((t.half_width[j] + t.rail_out(j, side)) * side)
@@ -191,8 +192,8 @@ static func rails(t: TrackPath) -> MeshInstance3D:
 			var m1 := e1 + t.up[j] * (RAIL_HEIGHT * 0.5)
 			var t0 := e0 + t.up[i] * RAIL_HEIGHT
 			var t1 := e1 + t.up[j] * RAIL_HEIGHT
-			var starts := flags[prev] == 0 or (not t.closed and i == 0)
-			var stops := flags[j] == 0 or (not t.closed and i == intervals - 1)
+			var starts := flags[prev] != TrackPath.WALL_RAIL or (not t.closed and i == 0)
+			var stops := flags[j] != TrackPath.WALL_RAIL or (not t.closed and i == intervals - 1)
 			var post0 := _E if starts else (_L + _D if i % GRID_STEP == 0 else 0.0)
 			var post1 := _E if stops else (_L + _D if j % GRID_STEP == 0 else 0.0)
 			buf.quad(e0, e1, m1, m0, 0.0, post1, _L + _D, post0)
@@ -210,7 +211,7 @@ static func edge_beacons(t: TrackPath) -> MultiMeshInstance3D:
 		if not t.has_surface(s):
 			continue
 		for side: int in [-1, 1]:
-			if t.has_wall(s, side):
+			if t.edge_at(s, side) != TrackPath.WALL_NONE:
 				continue
 			var f := t.frame_at(s)
 			f.origin += f.basis.x * ((t.half_width_at(s) + 0.3) * side) + f.basis.y * 0.25

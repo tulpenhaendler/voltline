@@ -2,7 +2,7 @@ class_name TrackDebug
 extends RefCounted
 ## Plain wire ribbon of a TrackPath, so a track can be seen before the real mesher
 ## exists: cyan road with a dashed centre line and a cross line every grid_step
-## samples, magenta see-through rails where the wall flags are set, gaps left open.
+## samples, magenta see-through rails where the wall bytes say rail, gaps left open.
 
 const ROAD_COLOR := Color("#18e0ff")
 const RAIL_COLOR := Color("#ff2bd6")
@@ -57,14 +57,14 @@ static func ribbon(track: TrackPath, grid_step: int = 4) -> MeshInstance3D:
 			_tri(road_v, road_f, c0, r1, c1, cross1 | dash_ca)
 		for side: int in [-1, 1]:
 			var flags_arr := track.wall_l if side < 0 else track.wall_r
-			if flags_arr[i] == 0:
+			if flags_arr[i] != TrackPath.WALL_RAIL:
 				continue
 			var e0 := l0 if side < 0 else r0
 			var e1 := l1 if side < 0 else r1
 			var t0 := e0 + track.up[i] * RAIL_HEIGHT
 			var t1 := e1 + track.up[j] * RAIL_HEIGHT
-			var starts := flags_arr[prev] == 0 or (not track.closed and i == 0)
-			var ends := flags_arr[j] == 0 or (not track.closed and i == intervals - 1)
+			var starts := flags_arr[prev] != TrackPath.WALL_RAIL or (not track.closed and i == 0)
+			var ends := flags_arr[j] != TrackPath.WALL_RAIL or (not track.closed and i == intervals - 1)
 			var post0 := Wire.EDGE_CA if (starts or i % grid_step == 0) else 0
 			var post1 := Wire.EDGE_BC if (ends or j % grid_step == 0) else 0
 			_tri(rail_v, rail_f, e0, e1, t1, post1)
