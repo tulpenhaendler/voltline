@@ -47,6 +47,10 @@ extends RefCounted
 
 const TRACK_NAME := "Neo Taipei"
 
+## Display name of the first bend of the lap: where the game names the drift button on
+## lap 1 (main.gd reads it through LevelCatalog.constant()).
+const DRIFT_HINT_SECTION := "Dragon Gate"
+
 ## Section marks of the main lap in lap order: [mark name, display name]. "start" is s = 0.
 const SECTIONS: Array = [
 	["start", "Neon Boulevard"],

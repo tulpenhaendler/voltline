@@ -2,7 +2,9 @@
 
 Neon-wireframe anti-gravity kart racer for **Godot 4.7.2** (GDScript, Forward+; Metal on
 the Mac it is built on, Vulkan on the Windows handheld it ships to, see §10).
-One track, **Coilspire Circuit**: a power-grid in orbit. 6 karts (1 player + 5 AI), 3 laps.
+Two levels: **Coilspire Circuit**, a power-grid in orbit, pure wireframe (§7), and **Neo
+Taipei**, a cel-shaded night city whose road forks in the night market (§12 to §15).
+6 karts (1 player + 5 AI), 3 laps.
 
 This file is the source of truth for conventions, file ownership, public APIs, tuning
 numbers and test recipes. If code must deviate from an API written here, the code's
@@ -25,8 +27,10 @@ owner updates this file (see "Ownership") or reports the deviation.
    At 100 % the driver can unleash Overdrive: a long, much stronger boost that drains
    the meter. Large cells sit on risky lines.
 
-Art direction: everything is glowing wireframe on near-black, generated in code.
-No imported assets of any kind (no textures, models, fonts or audio files).
+Art direction: glowing wireframe on near-black, generated in code; on Neo Taipei the
+solid things are cel-shaded (§14) and the wire language is kept for what glows and for
+what the player steers by. No imported assets of any kind (no textures, models, fonts or
+audio files).
 
 ---
 
@@ -115,15 +119,28 @@ core/                    foundation
   track_builder.gd         class_name TrackBuilder
   wire.gd                  class_name Wire            (wireframe mesh + material kit)
   shaders/wire.gdshader, wire_see_through.gdshader, wire.gdshaderinc
+  track_fork.gd            class_name TrackFork       (a road that splits and rejoins; §12)
   track_debug.gd           class_name TrackDebug      (plain ribbon mesh for tests)
   demo_track.gd            class_name DemoTrack       (small test circuit with every feature)
+  demo_fork.gd             class_name DemoFork        (small test circuit with a fork)
   game_settings.gd         class_name GameSettings    (the player's settings and their file; integration, §11)
   game_window.gd           class_name GameWindow      (fullscreen and which screen; integration, §11)
   stereo_rig.gd            class_name StereoRig       (side-by-side picture for 3D glasses; §11)
 level/                   level owner
-  level.gd                 class_name Level
-  coilspire_layout.gd      the lap: turtle program, marks, placements
-  track_mesher.gd, scenery.gd, sky/environment, battery models, shaders/
+  level.gd                 class_name Level           (a level by id: data, then its dresser, then batteries)
+  level_catalog.gd         class_name LevelCatalog    (the levels there are; §13)
+  coilspire_layout.gd      Coilspire's lap: turtle program, marks, placements
+  track_mesher.gd, scenery.gd, sky.gd, battery.gd, shaders/      Coilspire's road, scenery and sky; the battery model
+  level_mat.gd             class_name LevelMat        (the level materials; the toon materials and the Taipei palette, §14)
+  wire_buf.gd, toon_buf.gd class_name WireBuf, ToonBuf (triangle buffers in the wire format; ToonBuf adds a colour per triangle)
+  stroke_font.gd           class_name StrokeFont      (lettering as strokes: Latin, digits, arrows, signage characters; §14)
+  taipei/                  Neo Taipei (§15)
+    taipei_layout.gd         class_name TaipeiLayout    (both laps of the fork, features, placements, hints)
+    taipei_dresser.gd        class_name TaipeiDresser   (sky, street, pieces: what LevelCatalog names as the dresser)
+    taipei_kit.gd            class_name TaipeiKit       (placing things by the road; the driving corridor)
+    taipei_sky.gd            class_name TaipeiSky       (night sky, moon, far skyline and the city ground: one sky shader)
+    taipei_<piece>.gd        the pieces: street, temple, garden, market, landmarks, city (each `static build(level) -> Node3D`)
+  tools/layout_report.gd, taipei_report.gd            (design tools with --solve, not tests)
 kart/                    kart owner
   kart.gd                  class_name Kart
   kart_tuning.gd           class_name KartTuning      (all numbers in §6)
@@ -851,6 +868,8 @@ Environment switches read by `main.gd` (normal play sets none): `VOLTLINE_AUTOPI
 (player's kart on its AIDriver), `VOLTLINE_AUTOSTART=1` (skip the title),
 `VOLTLINE_QUIT_AFTER=<s>` (print `FrameMeter.report()` and quit), `VOLTLINE_VSYNC=0`
 (vsync off, so the frame time is the cost of a frame and not the display's interval).
+`VOLTLINE_LEVEL=<id or index>` starts on that level (`neo_taipei`, `1`; an unknown one
+starts on the first) whatever the settings say.
 `Performance.TIME_PROCESS` is the longest step of the last second, not an average.
 `FrameMeter` times frames with the clock: near the physics rate the engine snaps the
 delta of `_process` to whole physics steps. `VOLTLINE_WINDOWED=1` keeps an exported
@@ -859,9 +878,10 @@ build in a window.
 **Automated runs and the player's settings.** `user://settings.cfg` belongs to the
 player, and `user://` is the same directory for every copy of the project. So a run
 only uses that file when it is a normal play session: every headless run, and every
-run that sets `VOLTLINE_AUTOPILOT`, `VOLTLINE_AUTOSTART`, `VOLTLINE_QUIT_AFTER` or
-`VOLTLINE_WINDOWED` (the frame-time run sets one; the screenshot scenes ask for memory
-themselves), keeps its settings in memory and starts from the defaults.
+run that sets `VOLTLINE_AUTOPILOT`, `VOLTLINE_AUTOSTART`, `VOLTLINE_QUIT_AFTER`,
+`VOLTLINE_WINDOWED` or `VOLTLINE_LEVEL` (the frame-time run sets one; the screenshot
+scenes ask for memory themselves), keeps its settings in memory and starts from the
+defaults.
 `VOLTLINE_SETTINGS=<file>` makes any run use that file instead (the settings test does,
 with a file in the system's temp directory), and `VOLTLINE_SETTINGS=memory` forces
 memory. A windowed run of `main.tscn` that sets none of these reads and may write the
@@ -913,8 +933,10 @@ func adopt(key, value) -> void           # take over a value the world already h
 func reset() -> void
 ```
 
-- The file is a ConfigFile with one section, `[settings]`, holding the eight keys as
-  whole numbers and `true` / `false`.
+- The file is a ConfigFile with one section, `[settings]`, holding the nine keys as
+  whole numbers and `true` / `false`: the eight of the menu and `level` (the index of
+  the chosen level in `LevelCatalog.ids()`, 0 .. 15, default 0; not a row of the menu: it
+  is chosen on the title card, §13). A file without `level` loads as before.
 - **A file that is missing, empty, too large, not printable ASCII, or anything but
   section headers, comments and `word = true | false | whole number` lines gives the
   defaults, silently.** ConfigFile itself prints an `ERROR:` for text it cannot parse
@@ -1179,7 +1201,7 @@ fork (flat main branch, alt branch with a climb and a gap), for the tests of all
 
 ---
 
-## 13. Levels and the level select (level owner + integration)
+## 13. Levels and the level select (level owner + integration) — as built
 
 The game has more than one level. A level is an entry of `LevelCatalog`
 (`level/level_catalog.gd`):
@@ -1189,39 +1211,65 @@ class_name LevelCatalog
 const COILSPIRE := &"coilspire"
 const NEO_TAIPEI := &"neo_taipei"
 const DEFAULT := COILSPIRE
-static func ids() -> Array[StringName]              # in menu order
+const BUILT_IN: Array[Dictionary]                   # the levels that ship, one line each: {id, title, layout, dresser}
+static func ids() -> Array[StringName]              # in menu order: the built-in ones, then registered ones
 static func has(id: StringName) -> bool
-static func title(id: StringName) -> String         # "Coilspire Circuit", "Neo Taipei"
-static func layout(id: StringName) -> Script        # the layout script (statics, see below)
-static func dresser(id: StringName) -> Script       # the script whose static dress(level) builds what you see, or null: Coilspire's own
+static func title(id: StringName) -> String         # "Coilspire Circuit", "Neo Taipei"; "" for an id that is not there
+static func layout(id: StringName) -> Script        # the layout script (statics, see below), or null
+static func dresser(id: StringName) -> Script       # the script whose static dress(level) builds what you see, or null
+static func constant(id: StringName, name: StringName, fallback: Variant = null) -> Variant   # a constant of the layout script
 static func index_of(id: StringName) -> int         # -1 if unknown
 static func id_at(index: int) -> StringName         # wraps round
 static func register(id: StringName, entry: Dictionary) -> void    # tests add small levels: {title, layout, dresser}
 static func unregister(id: StringName) -> void
 ```
 
+An entry's `layout` and `dresser` are a Script or the path of one; a built-in level whose
+layout file is not in the project is simply not listed. An id the catalogue does not
+know is never an error: every query answers "not there" and `Level` falls back to
+Coilspire without a word (a log line with `ERROR:` would fail the test runner).
+
 A **layout** is a script with these statics (duck-typed; `CoilspireLayout` is the model):
 `TRACK_NAME`, `SECTIONS` (`[[mark, display name], ...]` of the main lap), `track() ->
 TrackPath` (cached; with `forks` linked if it has any), `features() -> Dictionary`,
 `placements(t) -> Dictionary` (`batteries`, `boost_pads`, `grid_slots`, `sections`, and
 `section_names`: mark -> display name for every mark of every lap), `drive_hints(t) ->
-Dictionary`. A **dresser** has `static func dress(level: Level) -> void`: it adds the
-environment, light, road and scenery under the level (the level has `track`, `features`
-and the placements by then; `Level` itself adds the battery nodes afterwards, on the lap
-each battery is on).
+Dictionary`, and optionally `DRIFT_HINT_SECTION` (the display name of the first bend,
+where the drift button is named on lap 1; "Capacitor Curve" on Coilspire, "Dragon Gate"
+on Neo Taipei). A **dresser** has `static func dress(level: Level) -> void`: it is called
+when the level has its id, `track`, `features` and `placements`, and adds the
+environment, light, road and scenery under the level (it may fill `level.environment`,
+`track_root` and `scenery`). `Level` adds the battery nodes itself afterwards, each on
+the lap it is on (`Level.lap_of(item)`: the main lap, or with `"fork": i` that fork's alt
+lap). A level without a dresser gets the plain dress: Coilspire's sky, a light and the
+`TrackMesher` road, plus the Coilspire scenery if its lap is the Coilspire lap.
 
-`Level` gains `var level_id: StringName = LevelCatalog.DEFAULT` (set before `build()`),
-and every static takes the id last, defaulting to Coilspire, so all existing calls mean
-what they meant: `Level.make_track(id)`, `make_placements(t, id)`, `make_features(id)`,
-`make_hints(t, id)`.
+`Level` has `var level_id: StringName = LevelCatalog.DEFAULT` (set before `build()`),
+`var placements: Dictionary` (the layout's whole dictionary: what `RaceManager.setup()`
+takes), and every static takes the id last, defaulting to Coilspire, so all earlier
+calls mean what they meant: `Level.make_track(id)`, `make_placements(t, id)`,
+`make_features(id)`, `make_hints(t, id)`.
 
-`main.gd` builds the level of `settings.level` (a whole number: the index in
-`LevelCatalog.ids()`; `VOLTLINE_LEVEL=<id>` overrides it for a run) and can rebuild the
-world for another one from the title screen: `load_level(id)` frees `World` (level, race,
-karts, camera), builds it again and re-binds the HUD, the audio wiring and the stereo
-rig. The title card shows the track with arrows; left / right (A D, arrows, D-pad,
-stick) change it while the title is up, the attract race behind the card then runs on
-the new level, and the choice is saved with the settings.
+**Choosing a level.** `main.gd` builds the level of `settings.level` (the index in
+`LevelCatalog.ids()`; out of range means the first) or of `VOLTLINE_LEVEL` (§10). On the
+title screen `select_level(step)` / `load_level(id)` change it: **only the `Level` node
+is replaced** (the old one is freed, the new one built as the first child of `World`),
+then `race.setup(level.track, level.placements, level.battery_nodes)`, the HUD's title
+and map are re-bound and `go_title()` restarts the attract race on the new lap. The
+`RaceManager`, the six karts, the camera, the HUD, the audio director and the stereo rig
+are the same objects before and after (every computer driver analyses the new lap once:
+a switch takes about 0.1 to 0.2 s). The title card shows the track's name between two
+arrows when there is more than one level (`Hud.track_count`), and its hint line names
+the buttons:
+
+| | Pad | Keyboard |
+|---|---|---|
+| Previous / next track (title screen only) | D-pad left / right, LB / RB | Left / Right, A / D |
+
+Not the left stick (it is what switches the prompts to pad mode, and tests flick it on
+the title). Nothing happens while the settings are open, in a race, while paused or on
+the results. The choice is written to the settings file when a race starts, when the
+settings menu closes and on quit; it never marks the settings dirty at start-up.
 
 ---
 
