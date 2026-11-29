@@ -56,6 +56,9 @@ const SIDE_CLEAR := 2.4
 ## Lowest height above the road of anything that crosses it (corridor: 7.5).
 const OVER_CLEAR := 7.7
 const LANTERN_DROP := 1.15         ## a round lantern, from its hook to the end of its tassel
+## Inside the banked bend the road's inner edge lies below the ground: what stands or
+## lies on the ground there keeps this far from the road edge (the street's bank is between).
+const BANK_CLEAR := 8.0
 
 const GATE_AFTER := 8.5            ## the gate stands this far into the bend (m after gate_in)
 const COL_TALL := OVER_CLEAR + LANTERN_DROP    ## hall columns, floor to the underside of the beams: a lantern hangs under a beam clear of the road
@@ -489,7 +492,7 @@ static func _bend(site: Site) -> void:
 	for k in 8:
 		if k == 1 or k == 6:
 			continue
-		site.stone_lanterns.append(TaipeiKit.standing(t, s0 + 14.0 + k * 11.0, hw + 8.6, ground) * _scaled(1.25))
+		site.stone_lanterns.append(TaipeiKit.standing(t, s0 + 14.0 + k * 11.0, hw + BANK_CLEAR + 1.6, ground) * _scaled(1.25))
 	TempleParts.tower(site.court, TaipeiKit.standing(t, s0 + 25.0, hw + 13.6, ground, -90.0), false)
 	TempleParts.tower(site.court, TaipeiKit.standing(t, s0 + 80.0, hw + 13.6, ground, -90.0), true)
 
@@ -525,9 +528,9 @@ static func _court(site: Site) -> void:
 	var radius := (d.x * r1.z - d.z * r1.x) / (r0.x * r1.z - r0.z * r1.x)
 	var centre := p0 + r0 * radius
 	centre.y = ground + 0.03
-	# paving: rings of slabs round that centre, as far as 6.5 m from the road, from the
-	# south wall round to the end of the bend
-	var rim := radius - site.hw - 6.5
+	# paving: rings of slabs round that centre, as far as BANK_CLEAR from the road, from
+	# the south wall round to the end of the bend
+	var rim := radius - site.hw - BANK_CLEAR
 	var south := site.at(0.0, SOUTH_WALL - 0.6).z
 	var a0 := atan2(p0.z - centre.z, p0.x - centre.x)
 	var a1 := atan2(p1.z - centre.z, p1.x - centre.x)
