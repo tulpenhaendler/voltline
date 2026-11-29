@@ -71,7 +71,7 @@ func _signature(p: StringName) -> Array:
 		&"clock_time":
 			return [size, int(round(hud.race_time * 1000.0))]
 		&"map_track":
-			return [size, hud.map_pts]
+			return [size, hud.map_pts, hud.map_branches]
 		&"map_dots":
 			return [size, now]
 		&"dial_face":
@@ -190,14 +190,14 @@ func _clock_time() -> void:
 
 
 # ---------------------------------------------------------------------------
-# minimap (bottom-left)
+# minimap (right, under the lap plate)
 # ---------------------------------------------------------------------------
 
 func _map_rect() -> Rect2:
 	return Rect2(x1 - 236.0, y0 + 152.0, 236.0, 220.0)
 
 
-# The plate and the lap: painted once.
+# The plate and the lap, with the other branch of every fork: painted once.
 func _map_track() -> void:
 	var r := _map_rect()
 	D.plate(self, r, D.CYAN, 16.0, 0.72)
@@ -205,15 +205,32 @@ func _map_track() -> void:
 		return
 	var side := 188.0
 	var c := r.get_center() + Vector2(0.0, 2.0)
-	var pts := PackedVector2Array()
-	pts.resize(hud.map_pts.size())
-	for i in pts.size():
-		pts[i] = c + hud.map_pts[i] * side
+	var pts := _map_line(hud.map_pts, c, side)
+	var branches: Array[PackedVector2Array] = []
+	for b in hud.map_branches:
+		branches.append(_map_line(b, c, side))
+	# the glow of every line first, then the lines: the lap's own last, so it runs
+	# unbroken past the places where a branch leaves it and comes back. A branch has
+	# only the narrow glow, a little stronger: the two roads of a fork are a few pixels
+	# apart on the map, and a wide glow on both would fill the space between them
 	draw_polyline(pts, D.with_alpha(D.CYAN, 0.12), 8.0)
 	draw_polyline(pts, D.with_alpha(D.CYAN, 0.2), 4.5)
+	for b in branches:
+		draw_polyline(b, D.with_alpha(Hud.MAP_ALT, 0.28), 4.5)
+	for i in branches.size():
+		draw_polyline_colors(branches[i], hud.map_branch_cols[i], 2.0, true)
 	draw_polyline_colors(pts, hud.map_cols, 2.0, true)
 	if hud.map_start.size() == 2:
 		draw_line(c + hud.map_start[0] * side, c + hud.map_start[1] * side, D.INK, 3.0)
+
+
+# A line of the map (unit square) in the plate's units.
+func _map_line(unit: PackedVector2Array, c: Vector2, side: float) -> PackedVector2Array:
+	var pts := PackedVector2Array()
+	pts.resize(unit.size())
+	for i in pts.size():
+		pts[i] = c + unit[i] * side
+	return pts
 
 
 # The karts on it: every frame.

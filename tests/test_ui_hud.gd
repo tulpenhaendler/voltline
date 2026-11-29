@@ -2,6 +2,9 @@ extends SceneTree
 ## Hud against fake race and kart objects (tests/shot_ui_fakes.gd): formatting
 ## helpers, then every HUD state driven for several hundred frames with the painters
 ## really drawing (the headless renderer accepts the draw calls), at four canvas sizes.
+## Then the minimap of a track that forks (DemoFork, Neo Taipei): the other branch as a
+## line of its own, fake karts that carry the lap they are on, and real Karts driven
+## through the fork with their dots watched tick by tick.
 
 const Fakes := preload("res://tests/shot_ui_fakes.gd")
 const DT := 1.0 / 60.0
@@ -13,6 +16,8 @@ var _race: Fakes.FakeRace
 var _kart: Fakes.FakeKart
 var _track: TrackPath
 var _frames: int = 0
+var _plain_pts: PackedVector2Array          # the minimap of _track, which has no fork
+var _fork_race: Fakes.FakeRace              # six karts that carry the lap they are on, on DemoFork
 
 
 func _check(ok: bool, msg: String) -> void:
@@ -55,6 +60,10 @@ func _run() -> void:
 	await _test_pause()
 	await _test_sizes()
 	await _test_parts()
+	_test_fork_map()
+	_test_fork_karts()
+	await _test_fork_parts()
+	await _test_city_map()
 	await _test_unbind()
 
 	print("ui_hud: %d frames driven, %d painter draws" % [_frames, _hud.frames_drawn])
@@ -633,6 +642,437 @@ func _test_parts() -> void:
 	_hud.drift_key = "SPACE"
 	_hud.show_title(false)
 	await _step(40)
+
+
+# --- a track that forks (DESIGN.md section 12) ---------------------------------------
+
+const KART_DT := 1.0 / 120.0          # the game's physics step
+
+
+## A fork as Hud reads it, by name: the lap through the other branch, and where that
+## branch leaves the common road and is back on it, in that lap's metres.
+class StubFork extends RefCounted:
+	var alt: TrackPath
+	var split_s: float = 0.0
+	var merge_alt: float = 0.0
+
+
+## What a real kart's dot on the minimap does over a drive: before() and after() go
+## around every Kart.tick().
+class DotWatch extends RefCounted:
+	var hud: Hud
+	var scale: float = 1.0           # map units per metre (the most: the map's view shortens some directions)
+	var step: float = 0.0            # the most the dot moved in a tick, map units
+	var excess: float = 0.0          # the most it moved further than the kart itself did, metres
+	var off: float = 0.0             # the furthest it was from the kart's own place while the kart was on the road, map units
+	var changes: int = 0             # changes of lap
+	var respawns: int = 0
+	var ticks: int = 0
+	var _dot: Vector2
+	var _pos: Vector3
+	var _lap: TrackPath
+
+	func watch(k: Kart) -> void:
+		k.respawned.connect(func() -> void: respawns += 1)
+
+	func before(k: Kart) -> void:
+		_dot = hud.map_kart(k)
+		_pos = k.pos
+		_lap = k.track
+
+	func after(k: Kart) -> void:
+		var dot := hud.map_kart(k)
+		var moved := dot.distance_to(_dot)
+		ticks += 1
+		step = maxf(step, moved)
+		excess = maxf(excess, moved / scale - k.pos.distance_to(_pos))
+		if k.grounded:
+			off = maxf(off, dot.distance_to(hud.map_point(k.pos)))
+		if k.track != _lap:
+			changes += 1
+
+
+# Distance from a point of the map to the nearest point of one of its lines.
+func _off_line(p: Vector2, line: PackedVector2Array) -> float:
+	var best := INF
+	for q in line:
+		best = minf(best, p.distance_to(q))
+	return best
+
+
+# The map, branches and all, is inside the unit square, fills it and is centred in it.
+func _check_map_box(what: String) -> void:
+	var lo := Vector2(INF, INF)
+	var hi := Vector2(-INF, -INF)
+	for p in _hud.map_pts:
+		lo = lo.min(p)
+		hi = hi.max(p)
+	for line in _hud.map_branches:
+		for p in line:
+			lo = lo.min(p)
+			hi = hi.max(p)
+	_check(lo.x >= -0.501 and lo.y >= -0.501 and hi.x <= 0.501 and hi.y <= 0.501, "%s: the minimap leaves the unit square: %s .. %s" % [what, lo, hi])
+	_check(maxf(hi.x - lo.x, hi.y - lo.y) > 0.99, "%s: the minimap does not fill its box" % what)
+	_check(absf(lo.x + hi.x) < 0.01 and absf(lo.y + hi.y) < 0.01, "%s: the minimap is not centred" % what)
+
+
+# Another TrackPath with the same road as `src`, and so with the same minimap.
+func _copy_track(src: TrackPath) -> TrackPath:
+	var dst := TrackPath.new()
+	for p: Dictionary in src.get_property_list():
+		if int(p["usage"]) & PROPERTY_USAGE_SCRIPT_VARIABLE:
+			dst.set(p["name"], src.get(p["name"]))
+	return dst
+
+
+# A real kart at (s0, x0) of a lap, going along it at v0.
+func _real_kart(track: TrackPath, s0: float, x0: float, v0: float) -> Kart:
+	var k := Kart.new()
+	k.visuals_enabled = false
+	k.setup(track, s0, x0)
+	k.vel = k.heading * v0
+	return k
+
+
+# The stick that takes a kart to lane x of the lap it is on: toward the lane, along the
+# road, with the bend fed forward (as tests/test_kart_fork.gd steers).
+func _steer_to(k: Kart, lane: float) -> float:
+	var fr := k.track.frame_at(k.s)
+	var nose := atan2(k.heading.dot(fr.basis.x), k.heading.dot(-fr.basis.z))
+	var v := absf(k.speed)
+	var want := atan2(lane - k.x, clampf(v * 0.45, 8.0, 24.0))
+	var bend := -k.track.curv_yaw_at(k.s + v * 0.2)
+	return clampf((3.0 * (want - nose) + bend * v) / maxf(k.tuning.steer_rate_at(v), 0.1), -1.0, 1.0)
+
+
+## The map of a track that forks: the other branch is a line of its own from the split
+## to the merge, in the lap's view and square. And the height shading has a least span.
+func _test_fork_map() -> void:
+	# the fork-less track bound until now: no branches, and its 76 m of height still
+	# run from the dimmest to the brightest
+	_plain_pts = _hud.map_pts.duplicate()
+	_check(_hud.map_branches.is_empty() and _hud.map_branch_cols.is_empty(), "a track without forks has %d branches on its map" % _hud.map_branches.size())
+	var dim := 1.0
+	var bright := 0.0
+	for c in _hud.map_cols:
+		dim = minf(dim, c.a)
+		bright = maxf(bright, c.a)
+	_check(dim < 0.51 and bright > 0.99, "a track with hills is drawn from alpha %.2f to %.2f, want 0.5 to 1" % [dim, bright])
+
+	var main := DemoFork.build()
+	var fork := DemoFork.fork()
+	_fork_race = Fakes.make_race(main, true)
+	_fork_race.state = State.RACING
+	_hud.bind(_fork_race, _fork_race.player, main)
+	_check(_hud.map_pts.size() > 100 and _hud.map_pts.size() <= Hud.MAP_POINTS + 2, "fork: the lap has %d points on the minimap" % _hud.map_pts.size())
+	_eq(_hud.map_cols.size(), _hud.map_pts.size(), "fork: the lap's colours")
+	_eq(_hud.map_start.size(), 2, "fork: start line")
+	_eq(_hud.map_branches.size(), 1, "fork: branches on the minimap")
+	_eq(_hud.map_branch_cols.size(), _hud.map_branches.size(), "fork: lists of branch colours")
+	if _hud.map_branches.size() != 1 or _hud.map_branch_cols.size() != 1:
+		return
+	var branch := _hud.map_branches[0]
+	var cols := _hud.map_branch_cols[0]
+	_check(branch.size() > 20, "fork: the branch has only %d points" % branch.size())
+	_eq(cols.size(), branch.size(), "fork: the branch's colours")
+	_check_map_box("fork")
+	# sampled with the lap's step: as many points to the metre
+	var lap_rate := (_hud.map_pts.size() - 1) / main.length
+	var branch_rate := (branch.size() - 1) / (fork.merge_alt - fork.split_s)
+	_check(absf(branch_rate / lap_rate - 1.0) < 0.1, "fork: the branch has %.3f points to the metre, the lap %.3f" % [branch_rate, lap_rate])
+	# it leaves the lap's line at the split and is back on it at the merge...
+	var last := branch.size() - 1
+	var ends := maxf(_off_line(branch[0], _hud.map_pts), _off_line(branch[last], _hud.map_pts))
+	_check(ends < 0.02, "fork: the branch begins or ends %.4f map units off the lap's line" % ends)
+	var places := maxf(branch[0].distance_to(_hud.map_point(main.pos_at(fork.split_s))), branch[last].distance_to(_hud.map_point(main.pos_at(fork.merge_main))))
+	_check(places < 0.005, "fork: the branch begins or ends %.4f map units from the split or the merge" % places)
+	# ...and is another road in between
+	var apart := 0.0
+	for p in branch:
+		apart = maxf(apart, _off_line(p, _hud.map_pts))
+	_check(apart > 0.05, "fork: the branch is never more than %.3f map units from the lap's own line" % apart)
+	# the lap is flat: one tone. The branch climbs 7.5 m: it starts in the lap's
+	# brightness, brightens on the way up, and its gap is in the gap colour
+	var gap_col := Color(HudDraw.MAGENTA.r, HudDraw.MAGENTA.g, HudDraw.MAGENTA.b, 0.55)
+	var tones := {}
+	for c in _hud.map_cols:
+		tones[c] = true
+	_eq(tones.size(), 1, "fork: tones of a flat lap")
+	var gap_points := 0
+	var top := 0.0
+	for c in cols:
+		if c == gap_col:
+			gap_points += 1
+		else:
+			top = maxf(top, c.a)
+	_check(gap_points >= 2 and gap_points <= 5, "fork: %d points of the branch are in the gap colour (the gap is 11 m, a point every 3 m)" % gap_points)
+	_check(absf(cols[0].a - _hud.map_cols[0].a) < 0.01 and top > 0.9, "fork: the branch goes from alpha %.2f to %.2f, want the lap's %.2f to nearly 1" % [cols[0].a, top, _hud.map_cols[0].a])
+	print("ui_hud: DemoFork's minimap has %d points for the lap and %d for the branch, which is up to %.3f map units from the lap and joins it within %.4f" % [
+			_hud.map_pts.size(), branch.size(), apart, ends])
+
+	# a street that is level to a few centimetres is one tone too: its heights are not
+	# spread from the dimmest to the brightest
+	var street := _copy_track(main)
+	street.forks = []
+	var pos := main.pos.duplicate()
+	for i in pos.size():
+		var p := pos[i]
+		p.y += 0.02 * sin(i * 0.37)
+		pos[i] = p
+	street.pos = pos
+	_hud.bind(_fork_race, _fork_race.player, street)
+	dim = 1.0
+	bright = 0.0
+	for c in _hud.map_cols:
+		dim = minf(dim, c.a)
+		bright = maxf(bright, c.a)
+	_check(dim > 0.499 and bright < 0.51, "a street with 4 cm between its lowest and highest road is drawn from alpha %.3f to %.3f, want one tone near 0.5" % [dim, bright])
+	_check(_hud.map_branches.is_empty(), "the same road without its fork still has a branch on the map")
+
+	# a branch that runs on from the far end of the lap, outside the lap's own box and
+	# above its highest road, is inside the map's square all the same and is the
+	# brightest road on it
+	var b := TrackBuilder.new(Transform3D(Basis.IDENTITY, Vector3(0.0, 50.0, -300.0)), 1.0, 8.0)
+	b.straight(200.0)
+	var spur := StubFork.new()
+	spur.alt = b.build(false)
+	spur.merge_alt = spur.alt.length
+	var hills := _copy_track(_track)
+	hills.forks = [spur]
+	_hud.bind(_fork_race, _fork_race.player, hills)
+	_eq(_hud.map_branches.size(), 1, "a branch outside the lap's box: branches on the minimap")
+	_check_map_box("a branch outside the lap's box")
+	if _hud.map_branch_cols.size() == 1:
+		dim = 1.0
+		for c in _hud.map_branch_cols[0]:
+			dim = minf(dim, c.a)
+		bright = 0.0
+		for c in _hud.map_cols:
+			bright = maxf(bright, c.a)
+		_check(dim > 0.99 and bright < 0.95, "a branch above the lap's highest road is drawn at alpha %.2f and the lap up to %.2f, want 1 and less" % [dim, bright])
+	_hud.bind(_fork_race, _fork_race.player, main)
+
+
+## Kart dots on a track that forks: each on the lap its kart is on, and over the seam
+## between the two laps without a jump.
+func _test_fork_karts() -> void:
+	if _hud.map_branches.size() != 1:
+		return
+	var main := DemoFork.build()
+	var fork := DemoFork.fork()
+	var alt := fork.alt
+	var branch := _hud.map_branches[0]
+	var k := _fork_race.player as Fakes.FakeLapKart
+	k.x = 0.0
+	var worst_alt := 0.0
+	var worst_main := 0.0
+	var mixed := 0
+	var on_main := Vector2.ZERO
+	for i in 20:
+		var along := (i + 0.5) / 20.0
+		k.track = alt
+		k.s = lerpf(fork.split_s, fork.merge_alt, along)
+		var on_alt := _hud.map_kart(k)
+		worst_alt = maxf(worst_alt, _off_line(on_alt, branch))
+		k.track = main
+		k.s = lerpf(fork.split_s, fork.merge_main, along)
+		on_main = _hud.map_kart(k)
+		worst_main = maxf(worst_main, _off_line(on_main, _hud.map_pts))
+		# in the middle of the fork the roads are apart: each dot on its own line, clear of the other
+		if i >= 5 and i < 15 and (_off_line(on_alt, _hud.map_pts) < 0.03 or _off_line(on_main, branch) < 0.03):
+			mixed += 1
+	_check(worst_alt < 0.012, "fork: a kart on the alt lap is %.4f map units off the branch's line" % worst_alt)
+	_check(worst_main < 0.012, "fork: a kart on the main branch is %.4f map units off the lap's line" % worst_main)
+	_eq(mixed, 0, "fork: places in the middle of the fork where a dot is on the other branch's line")
+	# a kart that does not say which lap it is on is on the track Hud was bound to
+	var plain := Fakes.FakeKart.new()
+	plain.s = k.s
+	k.track = null
+	_check(_hud.map_kart(plain).distance_to(on_main) < 1.0e-6 and _hud.map_kart(k).distance_to(on_main) < 1.0e-6,
+			"fork: a kart without a track of its own is not placed on the bound track")
+	# the seam: where the two roads overlap a kart is on one lap or the other by a
+	# hand's width, and the same place counted on either lap is the same dot
+	var seam := 0.0
+	for zone: Array in [[fork.split_s, fork.gore_main], [fork.join_main, fork.merge_main]]:
+		for i in 10:
+			var s := lerpf(zone[0], zone[1], (i + 0.5) / 10.0)
+			k.track = main
+			k.s = s
+			k.x = 3.0 * fork.side
+			var as_main := _hud.map_kart(k)
+			var there := alt.project(main.to_world(k.s, k.x, 0.0), fork.to_alt(s))
+			k.track = alt
+			k.s = there.x
+			k.x = there.y
+			seam = maxf(seam, as_main.distance_to(_hud.map_kart(k)))
+	_check(seam < 0.001, "fork: the same place counted on the main lap and on the alt lap is %.5f map units apart on the map" % seam)
+
+	# a real kart down the alt side of the trunk at top speed: onto the alt lap at the
+	# split, over the gap, back onto the main lap at the merge
+	var through := _real_kart(main, fork.split_s - 80.0, 4.0 * fork.side, 40.0)
+	var w := DotWatch.new()
+	w.hud = _hud
+	w.scale = float(_hud.get("_map_scale"))
+	w.watch(through)
+	while not (through.fork == null and through.s > fork.merge_main + 30.0) and w.ticks < 1500:
+		var lane := 0.0
+		if through.fork == null and through.s < fork.gore_main:
+			lane = 4.0 * fork.side
+		elif through.fork != null and through.s < fork.gore_alt:
+			lane = 3.0 * fork.side
+		through.in_throttle = 1.0
+		through.in_steer = _steer_to(through, lane) if through.grounded else 0.0
+		w.before(through)
+		through.tick(KART_DT)
+		w.after(through)
+	_check(w.changes == 2 and w.respawns == 0 and through.fork == null and through.s > fork.merge_main + 30.0,
+			"fork: the kart should take the alt branch and come back (%d changes of lap, %d respawns, s=%.0f after %d ticks)" % [w.changes, w.respawns, through.s, w.ticks])
+	_check(w.step < 0.012, "fork: the dot of a kart through the alt branch moved %.4f map units in one tick" % w.step)
+	_check(w.excess < 0.05, "fork: the dot of a kart through the alt branch moved %.3f m further in a tick than the kart did" % w.excess)
+	_check(w.off < 0.001, "fork: the dot of a kart on the road was %.5f map units from the kart" % w.off)
+	through.free()
+	# and a slow one that weaves across the line between the two roads on the way to
+	# the gore: whichever lap it is on, it steers for the other road
+	var weaver := _real_kart(main, fork.split_s - 30.0, 0.0, 6.0)
+	var v := DotWatch.new()
+	v.hud = _hud
+	v.scale = w.scale
+	v.watch(weaver)
+	while weaver.lap_s < fork.gore_main + 25.0 and v.ticks < 3000:
+		var lane := 0.0
+		if weaver.lap_s < fork.gore_main - 3.0:
+			lane = 9.0 * fork.side * (1.0 if weaver.fork == null else -1.0)
+		weaver.in_throttle = 6.0 / weaver.tuning.top_speed
+		weaver.in_steer = _steer_to(weaver, lane) if weaver.grounded else 0.0
+		v.before(weaver)
+		weaver.tick(KART_DT)
+		v.after(weaver)
+	_check(v.changes >= 3 and v.respawns == 0, "fork: the weaving kart should cross the line between the roads several times (%d changes of lap, %d respawns)" % [v.changes, v.respawns])
+	_check(v.step < 0.012, "fork: the dot of a kart weaving across the seam moved %.4f map units in one tick" % v.step)
+	_check(v.excess < 0.05, "fork: the dot of a kart weaving across the seam moved %.3f m further in a tick than the kart did" % v.excess)
+	_check(v.off < 0.001, "fork: the dot of a weaving kart on the road was %.5f map units from the kart" % v.off)
+	weaver.free()
+	print("ui_hud: dots on DemoFork are within %.4f (alt lap) and %.4f (main branch) map units of their line; the same place on either lap is %.6f apart; a real kart's dot moved at most %.4f map units a tick through the alt branch (%d changes of lap, %.4f m further than the kart, %.6f from it) and %.4f weaving over the split (%d changes, %.4f m, %.6f)" % [
+			worst_alt, worst_main, seam, w.step, w.changes, w.excess, w.off, v.step, v.changes, v.excess, v.off])
+	k.track = main
+	k.s = 0.0
+	k.x = 3.0
+
+
+## The map's track is painted once for a track, its branches included, and the dots
+## every frame, on a track that forks as on any other.
+func _test_fork_parts() -> void:
+	var main := DemoFork.build()
+	var fork := DemoFork.fork()
+	var gauges: HudLayer = _hud.get("_gauges")
+	var counts: Dictionary = gauges.get("redraws")
+	_hud.bind(_race, _kart, _track)
+	await _step(6)
+	var painted := int(counts.get(&"map_track", 0))
+	_hud.bind(_fork_race, _fork_race.player, main)
+	await _step(6)
+	_eq(int(counts[&"map_track"]) - painted, 1, "repaints of the map's track for a track that forks")
+	# karts on both branches, moving: the track is not painted again, the dots every frame
+	for i in _fork_race.karts.size():
+		var k: Fakes.FakeLapKart = _fork_race.karts[i]
+		k.track = fork.alt if i % 2 == 1 else main
+		k.s = fork.split_s + 20.0 * i
+	var before := counts.duplicate()
+	var n := 60
+	for _i in n:
+		for k: Fakes.FakeLapKart in _fork_race.karts:
+			k.s = k.track.wrap_s(k.s + 30.0 * DT)
+		await _step()
+	_eq(int(counts[&"map_track"]) - int(before[&"map_track"]), 0, "repaints of the map's track in %d frames of karts on both branches" % n)
+	_check(int(counts[&"map_dots"]) - int(before[&"map_dots"]) >= n - 2, "the map's dots were repainted only %d times in %d frames" % [int(counts[&"map_dots"]) - int(before[&"map_dots"]), n])
+
+	# the same lap without a fork, then with one whose branch runs along the lap itself:
+	# nothing but the branch tells the two maps apart, and the track is repainted for it
+	var twin := _copy_track(_track)
+	_hud.bind(_race, _kart, twin)
+	await _step(6)
+	_check(_hud.map_pts == _plain_pts and _hud.map_branches.is_empty(), "a track without forks bound after one with: %d points (%d before), %d branches" % [
+			_hud.map_pts.size(), _plain_pts.size(), _hud.map_branches.size()])
+	painted = int(counts[&"map_track"])
+	var along_lap := StubFork.new()
+	along_lap.alt = twin
+	along_lap.split_s = 120.5 * twin.ds
+	along_lap.merge_alt = 221.5 * twin.ds
+	var forked := _copy_track(_track)
+	forked.forks = [along_lap]
+	_hud.bind(_race, _kart, forked)
+	await _step(6)
+	_check(_hud.map_pts == _plain_pts and _hud.map_branches.size() == 1, "a branch along the lap itself: the lap's line should not change (%d points, %d before) and there should be one branch (%d)" % [
+			_hud.map_pts.size(), _plain_pts.size(), _hud.map_branches.size()])
+	_eq(int(counts[&"map_track"]) - painted, 1, "repaints of the map's track when only a branch is new")
+	# things in `forks` that are not forks, or have no branch to show, draw nothing
+	painted = int(counts[&"map_track"])
+	var no_range := StubFork.new()
+	no_range.alt = twin
+	var odd := _copy_track(_track)
+	odd.forks = [null, 7, RefCounted.new(), StubFork.new(), no_range]
+	_hud.bind(_race, _kart, odd)
+	await _step(6)
+	_check(_hud.map_pts == _plain_pts and _hud.map_branches.is_empty(), "a `forks` list without a fork in it gave %d branches" % _hud.map_branches.size())
+	_eq(int(counts[&"map_track"]) - painted, 1, "repaints of the map's track when its only branch is gone")
+	# and a track with the picture that is already there is not painted again
+	painted = int(counts[&"map_track"])
+	_hud.bind(_race, _kart, _track)
+	await _step(6)
+	_eq(int(counts[&"map_track"]) - painted, 0, "repaints of the map's track for the same picture")
+
+
+## Neo Taipei: the map fills its box, both branches of the Night Market are on it, and
+## a kart on either is on its own line.
+func _test_city_map() -> void:
+	var city: TrackPath = Level.make_track(LevelCatalog.NEO_TAIPEI)
+	_eq(city.forks.size(), 1, "Neo Taipei: forks")
+	if city.forks.size() != 1:
+		return
+	var fork: TrackFork = city.forks[0]
+	var race := Fakes.make_race(city, true)
+	race.state = State.RACING
+	_hud.bind(race, race.player, city)
+	await _step(6)
+	_check(_hud.map_pts.size() > 100 and _hud.map_pts.size() <= Hud.MAP_POINTS + 2, "Neo Taipei: the lap has %d points on the minimap" % _hud.map_pts.size())
+	_eq(_hud.map_branches.size(), 1, "Neo Taipei: branches on the minimap")
+	if _hud.map_branches.size() == 1:
+		var branch := _hud.map_branches[0]
+		_check(branch.size() > 20, "Neo Taipei: the branch has only %d points" % branch.size())
+		_check_map_box("Neo Taipei")
+		var ends := maxf(_off_line(branch[0], _hud.map_pts), _off_line(branch[branch.size() - 1], _hud.map_pts))
+		_check(ends < 0.02, "Neo Taipei: the branch begins or ends %.4f map units off the lap's line" % ends)
+		var gap_col := Color(HudDraw.MAGENTA.r, HudDraw.MAGENTA.g, HudDraw.MAGENTA.b, 0.55)
+		_check(_hud.map_branch_cols[0].has(gap_col), "Neo Taipei: the skyway's gap is not on the map")
+		# Market Street and the Lantern Skyway: a kart on each, at the same way through
+		# the fork, are two dots, each on its own line
+		var k := race.player as Fakes.FakeLapKart
+		k.x = 0.0
+		var worst_alt := 0.0
+		var worst_main := 0.0
+		var closest := INF
+		for i in 20:
+			var along := (i + 0.5) / 20.0
+			k.track = fork.alt
+			k.s = lerpf(fork.split_s, fork.merge_alt, along)
+			var on_alt := _hud.map_kart(k)
+			worst_alt = maxf(worst_alt, _off_line(on_alt, branch))
+			k.track = city
+			k.s = lerpf(fork.split_s, fork.merge_main, along)
+			var on_main := _hud.map_kart(k)
+			worst_main = maxf(worst_main, _off_line(on_main, _hud.map_pts))
+			if i >= 5 and i < 15:
+				closest = minf(closest, on_alt.distance_to(on_main))
+		_check(worst_alt < 0.012, "Neo Taipei: a kart on the skyway is %.4f map units off the branch's line" % worst_alt)
+		_check(worst_main < 0.012, "Neo Taipei: a kart on Market Street is %.4f map units off the lap's line" % worst_main)
+		_check(closest > 0.02, "Neo Taipei: karts on the two branches are only %.4f map units apart on the map in the middle of the fork" % closest)
+		print("ui_hud: Neo Taipei's minimap has %d points for the lap and %d for the skyway; dots are within %.4f (skyway) and %.4f (Market Street) of their line, and the branches %.3f map units (%.1f px of the 188) apart or more in the middle of the fork" % [
+				_hud.map_pts.size(), branch.size(), worst_alt, worst_main, closest, closest * 188.0])
+	# back to the track without a fork: its map as it was, no branch left over
+	_hud.bind(_race, _kart, _track)
+	await _step(5)
+	_check(_hud.map_pts == _plain_pts and _hud.map_branches.is_empty() and _hud.map_branch_cols.is_empty(),
+			"back on the track without forks: %d points (%d before), %d branches" % [_hud.map_pts.size(), _plain_pts.size(), _hud.map_branches.size()])
 
 
 func _test_unbind() -> void:

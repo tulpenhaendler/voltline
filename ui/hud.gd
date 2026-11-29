@@ -36,6 +36,8 @@ const GO_LIFE := 1.1
 const OD_READY_TEXT := "OVERDRIVE READY"
 const MAP_POINTS := 360
 const MAP_TILT := 0.5            # radians the minimap camera leans back from straight down
+const MAP_MIN_SPAN := 6.0        # metres of height from the dimmest to the brightest road, at least: a flat street is one tone
+const MAP_ALT := Color("#91a1ff")   # the other branch of a fork on the minimap: the lap's cyan three quarters of the way to violet
 
 # --- texts the game may change -------------------------------------------------------
 var game_title: String = "VOLTLINE"
@@ -126,6 +128,8 @@ var settings_hint: PackedStringArray = PackedStringArray()     # ...and the expl
 var map_pts: PackedVector2Array = PackedVector2Array()     # minimap polyline, unit square
 var map_cols: PackedColorArray = PackedColorArray()
 var map_start: PackedVector2Array = PackedVector2Array()   # the start line, two points
+var map_branches: Array[PackedVector2Array] = []           # the other branch of every fork of the track, split to merge, same square
+var map_branch_cols: Array[PackedColorArray] = []          # ...and its colours
 
 # --- private ---------------------------------------------------------------------------
 var _title_mode: int = 0          # 0 follow race.state, 1 forced on, -1 forced off
@@ -391,11 +395,17 @@ func map_yaw() -> float:
 	return atan2(_map_sin, _map_cos)
 
 
-## Where a kart-like object is on the minimap (uses its s and x).
+## Where a kart-like object is on the minimap: at its s and x on the lap it is on. That
+## is its own `track` when it has one (on the other branch of a fork, the fork's alt
+## lap, whose metres its s then counts) and the bound track otherwise.
 func map_kart(k: Object) -> Vector2:
 	if track == null or k == null:
 		return Vector2.ZERO
-	return map_point(track.to_world(_num(k, &"s", 0.0), _num(k, &"x", 0.0), 0.0))
+	var lap := track
+	var own: Variant = k.get(&"track")
+	if own is TrackPath:
+		lap = own
+	return map_point(lap.to_world(_num(k, &"s", 0.0), _num(k, &"x", 0.0), 0.0))
 
 
 # ---------------------------------------------------------------------------
@@ -628,11 +638,17 @@ static func _approach(v: float, target: float, step: float) -> float:
 ## Projects the centre line once. The view is a top view leaned back by MAP_TILT, so
 ## loops and stacked decks read as shapes instead of collapsing onto one line, and it
 ## is turned to whichever compass direction shows the most of the lap. Higher road is
-## drawn brighter; gaps are magenta.
+## drawn brighter; gaps are magenta. Where the track forks (DESIGN.md section 12) the
+## other branch is a line of its own from the split to the merge, in the same view and
+## the same square, so the map shows the road dividing and coming together again.
 func _build_minimap() -> void:
 	map_pts = PackedVector2Array()
 	map_cols = PackedColorArray()
 	map_start = PackedVector2Array()
+	# new arrays, not the old ones emptied: the painter holds on to what it painted
+	# last and repaints the map's track when these are no longer the same lines
+	map_branches = []
+	map_branch_cols = []
 	_map_mid = Vector2.ZERO
 	_map_scale = 1.0
 	_map_cos = 1.0
@@ -645,6 +661,12 @@ func _build_minimap() -> void:
 	for p in track.pos:
 		lo = lo.min(p)
 		hi = hi.max(p)
+	var branches := _map_fork_branches()
+	for b in branches:
+		var alt: TrackPath = b[0]
+		for j in range(int(b[1]), int(b[2]) + 1):
+			lo = lo.min(alt.pos[j])
+			hi = hi.max(alt.pos[j])
 	_map_centre = (lo + hi) * 0.5
 	var step := maxi(1, int(ceil(float(n) / MAP_POINTS)))
 	var sample := PackedVector3Array()
@@ -652,6 +674,12 @@ func _build_minimap() -> void:
 	while i < n:
 		sample.append(track.pos[i])
 		i += step
+	for b in branches:
+		var alt: TrackPath = b[0]
+		i = int(b[1])
+		while i <= int(b[2]):
+			sample.append(alt.pos[i])
+			i += step
 	# pick the view direction that covers the most cells of a coarse grid; turning
 	# away from "north up" has to earn it
 	var best_yaw := 0.0
@@ -667,30 +695,89 @@ func _build_minimap() -> void:
 	var raw := PackedVector2Array()
 	var raw_lo := Vector2(INF, INF)
 	var raw_hi := Vector2(-INF, -INF)
-	var span := maxf(hi.y - lo.y, 0.001)
+	# a street that is flat but for a kerb's height is one tone: without a least span
+	# its few centimetres would be spread from the dimmest to the brightest
+	var span := maxf(hi.y - lo.y, MAP_MIN_SPAN)
 	i = 0
 	while i < n:
 		var q := _map_raw(track.pos[i])
 		raw.append(q)
 		raw_lo = raw_lo.min(q)
 		raw_hi = raw_hi.max(q)
-		var height := (track.pos[i].y - lo.y) / span
-		var col := HudDraw.CYAN.lerp(HudDraw.INK, 0.45 * height)
-		col = Color(col.r, col.g, col.b, 0.5 + 0.5 * height)
-		if track.surface[i] == 0:
-			col = Color(HudDraw.MAGENTA.r, HudDraw.MAGENTA.g, HudDraw.MAGENTA.b, 0.55)
-		map_cols.append(col)
+		map_cols.append(_map_tone((track.pos[i].y - lo.y) / span, track.surface[i] != 0, false))
 		i += step
 	if track.closed:
 		raw.append(raw[0])
 		map_cols.append(map_cols[0])
+	# the branches: the same step, the last sample always (it is where the branch is
+	# back on the lap), and no closing point
+	var branch_raw: Array[PackedVector2Array] = []
+	for b in branches:
+		var alt: TrackPath = b[0]
+		var last := int(b[2])
+		var line := PackedVector2Array()
+		var cols := PackedColorArray()
+		i = int(b[1])
+		while true:
+			var q := _map_raw(alt.pos[i])
+			line.append(q)
+			raw_lo = raw_lo.min(q)
+			raw_hi = raw_hi.max(q)
+			cols.append(_map_tone((alt.pos[i].y - lo.y) / span, alt.surface[i] != 0, true))
+			if i >= last:
+				break
+			i = mini(i + step, last)
+		branch_raw.append(line)
+		map_branch_cols.append(cols)
 	_map_mid = (raw_lo + raw_hi) * 0.5
 	_map_scale = 1.0 / maxf(maxf(raw_hi.x - raw_lo.x, raw_hi.y - raw_lo.y), 0.001)
 	for q in raw:
 		map_pts.append((q - _map_mid) * _map_scale)
+	for line in branch_raw:
+		var pts := PackedVector2Array()
+		for q in line:
+			pts.append((q - _map_mid) * _map_scale)
+		map_branches.append(pts)
 	var half := track.half_width[0] * 1.6
 	map_start.append(map_point(track.pos[0] - track.right[0] * half))
 	map_start.append(map_point(track.pos[0] + track.right[0] * half))
+
+
+## The other branch of every fork of the bound track, as [alt lap, first sample, last
+## sample] of the lap that runs through it. Read from `track.forks` by name: each fork
+## has `alt` (that lap) and `split_s` / `merge_alt` (where its branch leaves the common
+## road and is back on it, in its own metres). The first sample is at or just before
+## the split and the last at or just after the merge, so both are on the main lap too.
+func _map_fork_branches() -> Array[Array]:
+	var found: Array[Array] = []
+	var forks: Variant = track.get(&"forks")
+	if not (forks is Array):
+		return found
+	for f: Variant in (forks as Array):
+		if not (f is Object):
+			continue
+		var fork: Object = f
+		var lap: Variant = fork.get(&"alt")
+		if not (lap is TrackPath):
+			continue
+		var alt: TrackPath = lap
+		if alt.count < 2 or alt.ds <= 0.0:
+			continue
+		var first := maxi(int(floor(_num(fork, &"split_s", 0.0) / alt.ds)), 0)
+		var last := mini(int(ceil(_num(fork, &"merge_alt", 0.0) / alt.ds)), alt.count - 1)
+		if last > first:
+			found.append([alt, first, last])
+	return found
+
+
+## The colour of a point of the minimap's lines: brighter and more solid the higher the
+## road (`height` 0 .. 1 over the map's span of heights), magenta where there is no
+## road. The other branch of a fork is as bright, in a tone of its own.
+static func _map_tone(height: float, road: bool, branch: bool) -> Color:
+	if not road:
+		return Color(HudDraw.MAGENTA.r, HudDraw.MAGENTA.g, HudDraw.MAGENTA.b, 0.55)
+	var col := (MAP_ALT if branch else HudDraw.CYAN).lerp(HudDraw.INK, 0.45 * height)
+	return Color(col.r, col.g, col.b, 0.5 + 0.5 * height)
 
 
 ## Unscaled minimap projection: turn about world up, then lean the camera back.
