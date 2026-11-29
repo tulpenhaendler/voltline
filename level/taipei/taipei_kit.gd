@@ -105,9 +105,13 @@ static func corridor_coords(p: Vector3, margin: float = 0.0) -> Dictionary:
 ## Probes every triangle under `node` (MeshInstance3D and MultiMeshInstance3D, in the
 ## node's own space: build() results sit at the level's origin) on a grid of SAMPLE_STEP
 ## metres and counts the probes inside the corridor. Returns {hits, probes, first (world
-## point), first_node (name), first_coords ({lap, s, x, h})}. hits must be 0 for scenery.
+## point), first_node (name), first_coords ({lap, s, x, h}), unchecked, first_unchecked}.
+## hits must be 0 for scenery. A MultiMesh is probed at the instance transforms that
+## LevelMat.multimesh() / toon_multimesh() leave on its node (meta "xforms"); one made
+## any other way cannot be read under --headless and is counted in `unchecked` (which
+## must be 0 too: build MultiMeshes with LevelMat).
 static func corridor_report(node: Node, margin: float = 0.0) -> Dictionary:
-	var out := {"hits": 0, "probes": 0, "first": Vector3.ZERO, "first_node": "", "first_coords": {}}
+	var out := {"hits": 0, "probes": 0, "first": Vector3.ZERO, "first_node": "", "first_coords": {}, "unchecked": 0, "first_unchecked": ""}
 	if node != null:
 		var xf := Transform3D.IDENTITY
 		if node is Node3D:
@@ -129,8 +133,19 @@ static func _probe_node(node: Node, xf: Transform3D, margin: float, out: Diction
 	elif node is MultiMeshInstance3D:
 		var mm := (node as MultiMeshInstance3D).multimesh
 		if mm != null and mm.mesh != null:
-			for i in mm.instance_count:
-				_probe_mesh(mm.mesh, xf * mm.get_instance_transform(i), margin, out, node.name)
+			# where the instances are: what LevelMat.multimesh() / toon_multimesh() left on
+			# the node (a MultiMesh cannot be read back under --headless)
+			var known: Variant = node.get_meta(&"xforms", null)
+			if known is Array and (known as Array).size() == mm.instance_count:
+				for inst: Transform3D in known:
+					_probe_mesh(mm.mesh, xf * inst, margin, out, node.name)
+			elif DisplayServer.get_name() != "headless":
+				for i in mm.instance_count:
+					_probe_mesh(mm.mesh, xf * mm.get_instance_transform(i), margin, out, node.name)
+			else:
+				out["unchecked"] = int(out["unchecked"]) + 1
+				if str(out["first_unchecked"]).is_empty():
+					out["first_unchecked"] = str(node.name)
 	for child in node.get_children():
 		var cx := xf
 		if child is Node3D:

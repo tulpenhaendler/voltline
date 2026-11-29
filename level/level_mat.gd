@@ -128,6 +128,10 @@ static func multimesh(node_name: String, mesh: Mesh, mat: Material, xforms: Arra
 	node.multimesh = mm
 	node.material_override = mat
 	node.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	# a MultiMesh cannot be read back under --headless (the transforms come back as
+	# identity): the node remembers where its instances are, for checks such as
+	# TaipeiKit.corridor_report()
+	node.set_meta(&"xforms", xforms)
 	return node
 
 
@@ -350,4 +354,8 @@ static func toon_multimesh(node_name: String, mesh: Mesh, mat: Material, xforms:
 	node.multimesh = mm
 	node.material_override = mat
 	node.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	# a MultiMesh cannot be read back under --headless (the transforms come back as
+	# identity): the node remembers where its instances are, for checks such as
+	# TaipeiKit.corridor_report()
+	node.set_meta(&"xforms", xforms)
 	return node

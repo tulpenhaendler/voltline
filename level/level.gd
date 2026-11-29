@@ -143,7 +143,10 @@ func lap_of(item: Dictionary) -> TrackPath:
 		return track
 	var index := int(item["fork"])
 	if index >= 0 and index < track.forks.size():
-		return (track.forks[index] as TrackFork).alt
+		# read by name, not by type: tests hang stand-in forks on a track
+		var alt: Variant = (track.forks[index] as Object).get(&"alt")
+		if alt is TrackPath:
+			return alt
 	return track
 
 

@@ -77,6 +77,16 @@ func _test_kit() -> void:
 	box.position = t.to_world(60.0, 30.0, 1.5)
 	_check(TaipeiKit.corridor_hits(box) == 0, "a box 30 m beside the road is reported")
 	box.free()
+	# MultiMesh instances are probed where LevelMat put them (they cannot be read back headless)
+	var spots: Array[Transform3D] = [Transform3D(Basis.IDENTITY, t.to_world(60.0, 30.0, 1.5)), Transform3D(Basis.IDENTITY, t.to_world(90.0, 1.0, 1.5))]
+	var many := LevelMat.toon_multimesh("Probe", Wire.box(Vector3(1.0, 1.0, 1.0)), LevelMat.toon(), spots)
+	var mrep := TaipeiKit.corridor_report(many)
+	_check(int(mrep["hits"]) > 0 and int(mrep["unchecked"]) == 0, "a MultiMesh instance on the road is not reported")
+	spots[1] = Transform3D(Basis.IDENTITY, t.to_world(90.0, 30.0, 1.5))
+	var aside := LevelMat.toon_multimesh("Probe", Wire.box(Vector3(1.0, 1.0, 1.0)), LevelMat.toon(), spots)
+	_check(TaipeiKit.corridor_hits(aside) == 0, "MultiMesh instances beside the road are reported")
+	many.free()
+	aside.free()
 
 
 func _test_level() -> void:
@@ -137,6 +147,8 @@ func _test_level() -> void:
 		var t1 := Time.get_ticks_msec()
 		var rep := TaipeiKit.corridor_report(piece)
 		print("  %s: %d probes, %d in the corridor (%d ms)" % [piece.name, int(rep["probes"]), int(rep["hits"]), Time.get_ticks_msec() - t1])
+		_check(int(rep["unchecked"]) == 0, "%s: MultiMesh %s was not made by LevelMat.multimesh() / toon_multimesh(), so where its instances are cannot be checked"
+				% [piece.name, str(rep["first_unchecked"])])
 		if int(rep["hits"]) > 0:
 			var c: Dictionary = rep["first_coords"]
 			_check(false, "%s: %d probes inside the corridor, first in %s at %s (lap %d s %.1f x %.1f h %.1f)" % [piece.name, int(rep["hits"]),
