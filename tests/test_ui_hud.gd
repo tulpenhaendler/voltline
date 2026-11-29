@@ -64,6 +64,8 @@ func _run() -> void:
 	_test_fork_karts()
 	await _test_fork_parts()
 	await _test_city_map()
+	await _test_two_forks()
+	await _test_coilspire_map()
 	await _test_unbind()
 
 	print("ui_hud: %d frames driven, %d painter draws" % [_frames, _hud.frames_drawn])
@@ -1073,6 +1075,118 @@ func _test_city_map() -> void:
 	await _step(5)
 	_check(_hud.map_pts == _plain_pts and _hud.map_branches.is_empty() and _hud.map_branch_cols.is_empty(),
 			"back on the track without forks: %d points (%d before), %d branches" % [_hud.map_pts.size(), _plain_pts.size(), _hud.map_branches.size()])
+
+
+## A lap with two forks: a branch for each, in the order of `forks`, each with its own
+## colours, both inside the map's square, and a kart on either one on its own line. And
+## karts that carry a lap, on a HUD that has no track: no map, nothing to place them on.
+func _test_two_forks() -> void:
+	var main := DemoFork.build()
+	var fork := DemoFork.fork()
+	# the second branch: a road of its own beside the lap, outside the lap's box
+	var b := TrackBuilder.new(Transform3D(Basis.IDENTITY, Vector3(140.0, 3.0, -60.0)), 1.0, 8.0)
+	b.straight(90.0)
+	var spur := StubFork.new()
+	spur.alt = b.build(false)
+	spur.merge_alt = spur.alt.length
+	var both := _copy_track(main)
+	both.forks = [fork, spur]
+	var gauges: HudLayer = _hud.get("_gauges")
+	var counts: Dictionary = gauges.get("redraws")
+	_hud.bind(_fork_race, _fork_race.player, main)
+	await _step(6)
+	var painted := int(counts[&"map_track"])
+	_hud.bind(_fork_race, _fork_race.player, both)
+	await _step(6)
+	_eq(int(counts[&"map_track"]) - painted, 1, "two forks: repaints of the map's track")
+	_eq(_hud.map_branches.size(), 2, "two forks: branches on the minimap")
+	_eq(_hud.map_branch_cols.size(), 2, "two forks: lists of branch colours")
+	if _hud.map_branches.size() == 2 and _hud.map_branch_cols.size() == 2:
+		for i in 2:
+			_check(_hud.map_branches[i].size() > 20, "two forks: branch %d has only %d points" % [i, _hud.map_branches[i].size()])
+			_eq(_hud.map_branch_cols[i].size(), _hud.map_branches[i].size(), "two forks: colours of branch %d" % i)
+		_check_map_box("two forks")
+		# each kart on the line of the branch it is on, clear of the other branch's
+		var k := _fork_race.player as Fakes.FakeLapKart
+		k.x = 0.0
+		var laps: Array[TrackPath] = [fork.alt, spur.alt]
+		var from: Array[float] = [fork.split_s, 0.0]
+		var to: Array[float] = [fork.merge_alt, spur.merge_alt]
+		var worst := 0.0
+		var nearest_other := INF
+		for i in 2:
+			k.track = laps[i]
+			for j in 10:
+				k.s = lerpf(from[i], to[i], (j + 0.5) / 10.0)
+				var dot := _hud.map_kart(k)
+				worst = maxf(worst, _off_line(dot, _hud.map_branches[i]))
+				if j >= 3 and j < 7:
+					nearest_other = minf(nearest_other, _off_line(dot, _hud.map_branches[1 - i]))
+		_check(worst < 0.012, "two forks: a kart on a branch is %.4f map units off that branch's line" % worst)
+		_check(nearest_other > 0.03, "two forks: a kart in the middle of one branch is %.4f map units from the other branch's line" % nearest_other)
+		# karts on the lap and on both branches: the dots are painted, the track is not painted again
+		for i in _fork_race.karts.size():
+			var rival: Fakes.FakeLapKart = _fork_race.karts[i]
+			rival.track = [main, fork.alt, spur.alt][i % 3]
+			rival.s = [40.0 * i, fork.split_s + 30.0 + 10.0 * i, 10.0 * i][i % 3]
+		painted = int(counts[&"map_track"])
+		await _step(12)
+		_eq(int(counts[&"map_track"]) - painted, 0, "two forks: repaints of the map's track in 12 frames of karts on the lap and both branches")
+		print("ui_hud: two forks give branches of %d and %d points; dots on them are within %.4f map units of their own line and %.3f or more from the other's" % [
+				_hud.map_branches[0].size(), _hud.map_branches[1].size(), worst, nearest_other])
+	# no track: no lines, and karts that carry a lap of their own have nowhere to be
+	_hud.bind(_fork_race, _fork_race.player, null)
+	await _step(6)
+	_check(_hud.map_pts.is_empty() and _hud.map_branches.is_empty() and _hud.map_branch_cols.is_empty(), "no track: %d points and %d branches on the minimap" % [
+			_hud.map_pts.size(), _hud.map_branches.size()])
+	for rival: Fakes.FakeLapKart in _fork_race.karts:
+		_check(_hud.map_kart(rival) == Vector2.ZERO, "no track: a kart with a lap of its own is at %s on the map" % _hud.map_kart(rival))
+	for rival: Fakes.FakeLapKart in _fork_race.karts:
+		rival.track = main
+		rival.s = 0.0
+	_hud.bind(_race, _kart, _track)
+	await _step(5)
+
+
+## Coilspire, the lap the game opens on: no fork, so no branch, as many points as its
+## length gives, the whole square, and its 50 m of height from the dimmest tone to the
+## brightest (the least span of the height shading is far below that).
+func _test_coilspire_map() -> void:
+	var coil: TrackPath = Level.make_track(LevelCatalog.COILSPIRE)
+	_eq(coil.forks.size(), 0, "Coilspire: forks")
+	_hud.bind(_race, _kart, coil)
+	await _step(6)
+	var step := maxi(1, int(ceil(float(coil.count) / Hud.MAP_POINTS)))
+	_eq(_hud.map_pts.size(), int(ceil(float(coil.count) / step)) + 1, "Coilspire: points on the minimap (every %d m and the closing point)" % step)
+	_eq(_hud.map_cols.size(), _hud.map_pts.size(), "Coilspire: colours")
+	_check(_hud.map_branches.is_empty() and _hud.map_branch_cols.is_empty(), "Coilspire: %d branches on the minimap" % _hud.map_branches.size())
+	_check_map_box("Coilspire")
+	var lo := INF
+	var hi := -INF
+	for p in coil.pos:
+		lo = minf(lo, p.y)
+		hi = maxf(hi, p.y)
+	_check(hi - lo > 4.0 * Hud.MAP_MIN_SPAN, "Coilspire is %.1f m high: the least span of the height shading (%.1f m) is not far below it" % [hi - lo, Hud.MAP_MIN_SPAN])
+	var gap_col := Color(HudDraw.MAGENTA.r, HudDraw.MAGENTA.g, HudDraw.MAGENTA.b, 0.55)
+	var dim := 1.0
+	var bright := 0.0
+	for c in _hud.map_cols:
+		if c != gap_col:
+			dim = minf(dim, c.a)
+			bright = maxf(bright, c.a)
+	_check(dim < 0.51 and bright > 0.97, "Coilspire is drawn from alpha %.3f to %.3f, want 0.5 to nearly 1" % [dim, bright])
+	_check(_hud.map_cols.has(gap_col), "Coilspire: the Spark Gap is not on the map")
+	var worst := 0.0
+	_kart.x = 0.0
+	for i in 40:
+		_kart.s = coil.length * i / 40.0
+		worst = maxf(worst, _off_line(_hud.map_kart(_kart), _hud.map_pts))
+	_check(worst < 0.012, "Coilspire: a kart dot is %.4f map units off the track line" % worst)
+	print("ui_hud: Coilspire's minimap has %d points, alpha %.3f to %.3f over %.1f m of height, dots within %.4f of the line" % [
+			_hud.map_pts.size(), dim, bright, hi - lo, worst])
+	_kart.s = 0.0
+	_hud.bind(_race, _kart, _track)
+	await _step(5)
 
 
 func _test_unbind() -> void:

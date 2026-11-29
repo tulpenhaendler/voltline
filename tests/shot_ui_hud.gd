@@ -12,15 +12,17 @@ extends Node3D
 ## counts are printed at the end.
 ## SHOT_TAG=_uw appends to the file names (ui_racing_uw.png), for runs at other sizes.
 ## SHOT_ONLY=racing,title saves just those.
-## SHOT_PART=fork is another run, of about 3 seconds: the racing HUD on a track that
+## SHOT_PART=fork is another run, of a few seconds: the racing HUD on a track that
 ## forks (DESIGN.md section 12), which is Neo Taipei with the two branches of its Night
 ## Market (SHOT_TRACK=demo: DemoFork). The fake karts carry the lap they are on
-## (FakeLapKart) and are spread over the fork, two on each branch, one before the split
-## and one after the merge; the backdrop is the ribbon of both roads. Saves
-##   ui_fork_main   the player on the lap's own branch
-##   ui_fork_alt    the player on the other branch
-## What to look at is the minimap: the road dividing and coming together again, and
-## every dot on the branch its kart is on.
+## (FakeLapKart); the backdrop is the ribbon of both roads. Saves
+##   ui_fork_empty  the field still at the start line: the fork with no dot on it
+##   ui_fork_main   the field spread over the fork, two karts on each branch, one before
+##                  the split and one after the merge; the player on the lap's own branch
+##   ui_fork_alt    the same with the player on the other branch
+## What to look at is the minimap: in the first the road dividing and coming together
+## again (on Neo Taipei the two lines are a few pixels apart, and the dots of karts in
+## the fork cover most of them), in the other two every dot on the branch its kart is on.
 
 const Fakes := preload("res://tests/shot_ui_fakes.gd")
 const State := Fakes.FakeRace.State
@@ -74,8 +76,6 @@ func _ready() -> void:
 		var box := Wire.instance(Wire.box(Vector3(1.7, 0.7, 2.7)), Wire.material(k.kart_color, 3.2))
 		add_child(box)
 		_boxes.append(box)
-	if _fork != null:
-		_spread_over_fork()
 	_hud = Hud.new()
 	add_child(_hud)
 	_hud.bind(_race, _kart, _track)
@@ -174,13 +174,17 @@ func _run_fork() -> void:
 	_race.race_time = 83.2
 	_kart.lap_times.append(41.527)
 	_kart.overdrive_charge = 0.45
-	await _hold(0.9)
+	# the field where the race begins, far from the fork: both of its lines, bare
+	await _hold_hud(1.2)
+	await _shoot("fork_empty")
+	_spread_over_fork()
+	await _hold_hud(0.4)
 	await _shoot("fork_main")
 	# the player on the other branch
 	var player := _kart as Fakes.FakeLapKart
 	player.track = _fork.alt
 	player.s = lerpf(_fork.split_s, _fork.merge_alt, 0.4)
-	await _hold(0.6)
+	await _hold_hud(0.4)
 	await _shoot("fork_alt")
 	await _audio.shutdown()
 	get_tree().quit()
@@ -297,6 +301,16 @@ func _run() -> void:
 func _hold(seconds: float) -> void:
 	var until := Time.get_ticks_msec() + int(seconds * 1000.0)
 	while Time.get_ticks_msec() < until:
+		await get_tree().process_frame
+
+
+# Waits by the HUD's own clock, and for one frame at least. While frames are slow (the
+# first ones of a run are) the wall clock runs ahead of it: a picture taken a second
+# after the start can have the gauges half faded in and the Overdrive gauge still filling.
+func _hold_hud(seconds: float) -> void:
+	var until := _hud.time + seconds
+	await get_tree().process_frame
+	while _hud.time < until:
 		await get_tree().process_frame
 
 
