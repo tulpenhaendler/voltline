@@ -1205,6 +1205,71 @@ the new level, and the choice is saved with the settings.
 
 ---
 
+## 14. The toon kit: cel shading next to the wire look (level owner)
+
+Cel-shaded geometry uses **the Wire kit's vertex format and line maths**, so every
+builder that exists (`WireBuf`, `Wire.box()` ... `Wire.prism()`, `Wire.merged()`) also
+makes toon geometry: the same barycentric edge lines are the **ink outlines**, and the
+dark fill between them is replaced by a **flat colour in two or three bands of light**.
+
+- **Normal.** Meshes carry no normals. The toon shaders take the face normal from the
+  screen-space derivatives of the view-space position (`cross(dFdx(VERTEX),
+  dFdy(VERTEX))`, turned to face the camera), which is exactly a flat-shaded normal and
+  works the same in both renderers. The light is a fixed world direction (uniform
+  `light_dir`, the level's moon), not a scene light: everything stays `unshaded`.
+- **Bands.** `n . l` above `band_hi` gives the lit tone, below `band_lo` the shade tone,
+  the base colour in between. Lit and shade are derived from the base (`lit_gain`,
+  `shade_gain`, and a `shade_tint` the shade is pulled toward: night blue), so one colour
+  per face is enough.
+- **Colour per triangle.** One material would mean one colour, and a market stall has
+  eight. The fill colour of a triangle is therefore packed into the one free vertex
+  channel, `UV2.y`, the same on the triangle's three vertices: 7 bits each of red, green
+  and blue and a 3-bit **emission level**, plus one so that `0` means "use the material's
+  `fill_color`" (`1 + level * 2097152 + r * 16384 + g * 128 + b`: at most 2^24, exact in a
+  32-bit float; `ToonBuf` does the packing). Level 0 is an ordinary banded fill. Levels
+  1 to 7 are **emissive**: the colour is not banded and is multiplied by a rising share
+  of the material's `glow` (dim road paint and lit windows at the bottom, lantern skins
+  in the middle, neon tubes at the top), so the environment's glow picks it up like a
+  wire line; ordinary fills stay below the glow threshold. Colours are authored as they
+  should look on screen (`Color("#c8323c")`): the shader compensates for the linear
+  pipeline and the tonemapper so a swatch comes out as written.
+- **Ink.** `line_color` / `energy` / `line_px` as in the wire shader. Dark ink
+  (`LevelMat.INK`, energy 1) for the cel look; a bright colour at energy 2-3 for
+  neon-edged things. Edge codes mean what they mean for wire (LINE, EDGE, BOLD,
+  +DETAIL); code 0 on every edge gives a face with no outline (road paint).
+- **Distance.** `haze_color` / `haze_start` / `haze_end` pull fills toward the horizon
+  colour far away, so the city reads in depth; ink fades with the same DETAIL rules.
+
+```gdscript
+# level/toon_buf.gd
+class_name ToonBuf extends WireBuf         # everything WireBuf has, plus a current colour
+var color: Color                           # fill of the triangles added from now on (set_color / glow)
+func set_color(c: Color) -> ToonBuf        # ordinary (banded) fill
+func set_glow(c: Color, level: int = 4) -> ToonBuf    # emissive fill, level 1 (dim paint) .. 7 (neon)
+func prism(xf, profile: PackedVector2Array, depth, edge := LINE) -> void     # extruded outline (roof sections, awnings, kerbs)
+func cylinder(xf, radius, height, sides := 10, edge := LINE, caps := true) -> void
+func cone(xf, radius, height, sides := 10, edge := LINE) -> void             # also frustum(xf, r0, r1, height, ...)
+func sphere(xf, radius, rings := 5, segments := 10, edge := LINE) -> void
+func lathe(xf, profile: PackedVector2Array, sides := 10, edge := LINE) -> void   # radius/height outline turned about Y (lanterns, urns, tree crowns)
+func tube(points: PackedVector3Array, radius, sides := 6, edge := 0.0) -> void    # along a polyline (cables, dragon, tails)
+func append_colored(mesh: Mesh, xf := Transform3D.IDENTITY) -> void          # a Wire-kit mesh in the current colour
+func text(text: String, xf, height, thickness, align := StrokeFont.ALIGN_CENTER) -> float   # StrokeFont strokes as quads in the current colour, no outline
+
+# level/level_mat.gd additions
+const INK := Color("#0a0d1c")
+static func toon(ink := INK, ink_energy := 1.0, line_px := 1.5, fill := Color.WHITE, glow := 2.6) -> ShaderMaterial
+static func toon_windows(wall: Color, lit_a: Color, lit_b: Color, ...) -> ShaderMaterial   # building faces: lit windows on a world-space grid, no geometry
+static func toon_water(deep: Color, light: Color, ...) -> ShaderMaterial                    # flat water with drifting cel bands and glints
+static func toon_multimesh(name, mesh, mat, xforms, tints := PackedColorArray()) -> MultiMeshInstance3D   # INSTANCE_CUSTOM.rgb tints faces whose packed colour is pure white
+```
+
+Shaders: `level/shaders/toon.gdshaderinc` (the shared body), `toon.gdshader`,
+`toon_windows.gdshader`, `toon_water.gdshader`. All `unshaded`, opaque, depth-writing.
+One mesh surface with one toon material draws a whole many-coloured object in one draw
+call; a MultiMesh of it draws a street of them.
+
+---
+
 ## 15. Neo Taipei (level owner)
 
 A night city: neon boulevard, a temple, a classical garden, twin towers with a bridge
