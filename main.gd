@@ -742,9 +742,14 @@ func _watch_wrong_way(delta: float) -> void:
 
 
 # The first bend of the first lap: the one moment the drift button is named in the race.
+# The HUD has just queued the section's name (it hears the signal first); the hint goes
+# up before it, for its full time, as the bend begins, and the name follows.
 func _on_section_entered(section_name: String) -> void:
 	if section_name == drift_hint_section and player.lap <= 1:
-		hud.flash_banner(drift_hint(), HudDraw.STAGE[1])
+		var title := section_name.to_upper()
+		hud.retire_banner(title)
+		hud.flash_banner(drift_hint(), HudDraw.STAGE[1], Hud.BANNER_LIFE)
+		hud.flash_banner(title, HudDraw.CYAN)
 
 
 ## How to drift, in a line, with the button of the device in use and the way the drift

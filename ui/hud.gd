@@ -137,6 +137,7 @@ var _results_on: bool = false
 var _pause_on: bool = false
 var _settings_on: bool = false
 var _banner_queue: Array[Dictionary] = []
+var _banner_min: float = 0.0             # seconds the banner on screen stays up even when others wait (flash_banner's min_life)
 var _prev_boost: float = 0.0
 var _prev_od_active: bool = false
 var _map_centre: Vector3 = Vector3.ZERO
@@ -229,8 +230,9 @@ func set_settings(rows: Array, selected: int, hint: PackedStringArray) -> void:
 
 ## Queues a banner in the top strip of the screen, between the position and the lap
 ## plates ("FINAL LAP", section names). A banner identical to the one showing or
-## waiting is ignored.
-func flash_banner(text: String, color := Color.WHITE) -> void:
+## waiting is ignored. min_life: once it is up it stays at least this long, even when
+## others are waiting (they normally cut it short).
+func flash_banner(text: String, color := Color.WHITE, min_life: float = 0.0) -> void:
 	if text.is_empty():
 		return
 	if banner == text and banner_t < banner_life:
@@ -240,10 +242,11 @@ func flash_banner(text: String, color := Color.WHITE) -> void:
 			return
 	if _banner_queue.size() >= 3:
 		_banner_queue.pop_front()
-	_banner_queue.append({"text": text, "color": color})
+	_banner_queue.append({"text": text, "color": color, "min": min_life})
 	if not banner.is_empty():
-		# something is waiting: the banner on screen makes way sooner
-		banner_life = minf(banner_life, maxf(BANNER_LIFE_QUEUED, banner_t + 0.4))
+		# something is waiting: the banner on screen makes way sooner (not before the
+		# time it was promised)
+		banner_life = minf(banner_life, maxf(maxf(BANNER_LIFE_QUEUED, banner_t + 0.4), _banner_min))
 
 
 ## "+15%" (kind 0, Cell, green) or "+30%" (kind 1, Power Cell, gold) next to the
@@ -362,8 +365,12 @@ func pending_banners() -> int:
 	return _banner_queue.size()
 
 
-# Takes a banner that begins with `prefix` off the screen (it fades out at once) and
-# out of the queue.
+## Takes a banner that begins with `prefix` off the screen (it fades out at once) and
+## out of the queue.
+func retire_banner(prefix: String) -> void:
+	_retire_banner(prefix)
+
+
 func _retire_banner(prefix: String) -> void:
 	if banner.begins_with(prefix):
 		banner_life = minf(banner_life, banner_t + 0.3)
@@ -438,6 +445,7 @@ func _reset_kart_view() -> void:
 	banner = ""
 	banner_t = 0.0
 	banner_life = BANNER_LIFE
+	_banner_min = 0.0
 	_banner_queue.clear()
 	wrong_way = false
 	if kart != null:
@@ -624,7 +632,8 @@ func _animate(dt: float, gdt: float) -> void:
 		banner = next.text
 		banner_color = next.color
 		banner_t = 0.0
-		banner_life = BANNER_LIFE if _banner_queue.is_empty() else BANNER_LIFE_QUEUED
+		_banner_min = float(next.get("min", 0.0))
+		banner_life = maxf(BANNER_LIFE if _banner_queue.is_empty() else BANNER_LIFE_QUEUED, _banner_min)
 
 
 static func _approach(v: float, target: float, step: float) -> float:

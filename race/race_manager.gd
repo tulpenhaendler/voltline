@@ -379,7 +379,9 @@ func _count_laps(e: Entry, respawns: int) -> void:
 		e.stats["lap_changes"] += 1
 	if k.fork == null:
 		e.alt_run = false
-	elif not e.alt_run and k.s >= k.fork.gore_alt:
+	elif not e.alt_run and k.s >= k.fork.gore_alt and k.s < k.fork.join_alt:
+		# a pass of the branch counts between its gore and its join: a kart that only
+		# touches the alt lap where the two roads come together again drove the other one
 		e.alt_run = true
 		e.stats["alt_laps"] += 1
 

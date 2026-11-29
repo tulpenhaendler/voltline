@@ -1517,8 +1517,8 @@ fork parameters after a change to `TaipeiLayout.P`).
 - **Sections** (main lap s): Neon Boulevard 0, Dragon Gate 150, Lantern Temple 260, Jade
   Garden 438, Sky Bridge 746, Riverside Sweep 1093, Night Market 1364 (Lantern Skyway on
   the alt lap from 1414), Ferris Loop 1788, Lantern Festival 2004, Dragon Hairpin 2134.
-- **The fork**: split 1410 (the same on both laps), roads apart from 1446, together
-  again from 1737 / 1738, merge 1771 / 1772 (main / alt). It is 357 m of westward
+- **The fork** (as `TrackFork.link()` measures it): split 1412 (the same on both laps),
+  roads apart from 1446, together again from 1736 / 1737, merge 1771 / 1772 (main / alt). It is 357 m of westward
   advance, longer than planned, because the Skyway needs its ramp, kicker, gap, a 51 m
   railed landing, the 50 m open roof and its ramp down, each with 12 m of straight
   between a bend and a slope. Market Street therefore has two chicanes (16/32/16 degrees

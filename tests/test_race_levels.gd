@@ -620,8 +620,19 @@ func _test_steps() -> void:
 	_player.lap = mini(_player.lap, 1)
 	_main.call(&"_on_section_entered", "Capacitor Curve")
 	_check(not _banner_texts().contains("DRIFT"), "the test level raised the drift hint at Coilspire's bend: %s" % _banner_texts())
-	_main.call(&"_on_section_entered", "Right Turn")
+	# through the race's own signal, which the HUD hears first (it queues the bend's name)
+	_race.section_entered.emit("Right Turn")
 	_check(_banner_texts().contains("STEER  TO  DRIFT"), "the test level did not raise the drift hint at its own first bend: %s" % _banner_texts())
+	# the hint goes up as the bend begins, before the section's name, and the name follows it
+	var order := _banner_texts().split(" | ")
+	var hint_at := -1
+	var name_at := -1
+	for i in order.size():
+		if hint_at < 0 and order[i].contains("STEER  TO  DRIFT"):
+			hint_at = i
+		if name_at < 0 and order[i] == "RIGHT TURN":
+			name_at = i
+	_check(hint_at >= 0 and name_at > hint_at, "the drift hint should come first and the bend's name after it: %s" % _banner_texts())
 
 	# Right from the last: round to the first, and Coilspire is exactly as it was
 	var second: Level = _level()

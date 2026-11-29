@@ -463,6 +463,17 @@ func _test_banners() -> void:
 	_hud.flash_banner("")
 	_eq(_hud.pending_banners(), 0, "an empty banner was queued")
 	await _step(int(Hud.BANNER_LIFE / DT) + 5)
+	# a banner given a minimum life keeps it although another one waits behind it (the drift
+	# hint at the first bend), and the one behind it follows
+	_hud.flash_banner("HOLD ME", HudDraw.LIME, Hud.BANNER_LIFE)
+	_hud.flash_banner("THEN ME")
+	await _step(int(Hud.BANNER_LIFE_QUEUED / DT) + 10)
+	_eq(_hud.banner, "HOLD ME", "a banner with a minimum life was cut short by the one queued behind it")
+	await _step(int((Hud.BANNER_LIFE - Hud.BANNER_LIFE_QUEUED) / DT) + 4)
+	_eq(_hud.banner, "THEN ME", "the banner queued behind a held one")
+	_hud.retire_banner("THEN")
+	await _step(int(0.3 / DT) + 2)
+	_eq(_hud.banner, "", "retire_banner() did not take the banner down")
 
 
 func _test_results() -> void:

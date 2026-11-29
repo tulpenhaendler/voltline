@@ -113,7 +113,12 @@ func _run(seed_value: int, strict: bool, shares: float = -1.0, player_share: flo
 	race.player_autopilot = true
 	var n := race.karts.size()
 	var out := {"finished": false, "ticks": 0, "rows": [], "bad": [], "hashes": PackedInt64Array(), "sections": [], "taken": {},
-			"pads": {}, "bumps": 0, "cross_bumps": 0, "finish_progress": {}, "finish_alt": {}, "finish_changes": {}, "max_step": 0.0, "min_step": 0.0}
+			"pads": {}, "bumps": 0, "cross_bumps": 0, "finish_progress": {}, "finish_alt": {}, "finish_changes": {}, "max_step": 0.0, "min_step": 0.0,
+			"finish_driven": {}}
+	# passes of the alt branch as driven: entries into the railed part of the branch (gore to
+	# join) while on the alt lap; rails keep a kart from changing lap in there
+	var driven: Dictionary = {}          # kart -> passes
+	var on_branch: Dictionary = {}       # kart -> on the railed alt branch last tick
 	var bad: Array = out["bad"]
 	var respawned: Dictionary = {}       # kart -> true, this tick
 	var switched: Dictionary = {}
@@ -140,7 +145,8 @@ func _run(seed_value: int, strict: bool, shares: float = -1.0, player_share: flo
 	race.kart_finished.connect(func(k: Kart, _place: int) -> void:
 		(out["finish_progress"] as Dictionary)[k.display_name] = k.progress
 		(out["finish_alt"] as Dictionary)[k.display_name] = int(race.stats_of(k)["alt_laps"])
-		(out["finish_changes"] as Dictionary)[k.display_name] = int(race.stats_of(k)["lap_changes"]))
+		(out["finish_changes"] as Dictionary)[k.display_name] = int(race.stats_of(k)["lap_changes"])
+		(out["finish_driven"] as Dictionary)[k.display_name] = int(driven.get(k, 0)))
 	for k: Kart in race.karts:
 		k.respawned.connect(func() -> void: respawned[k] = true)
 		k.lap_switched.connect(func(_fk: TrackFork, _to_alt: bool) -> void: switched[k] = true)
@@ -168,6 +174,11 @@ func _run(seed_value: int, strict: bool, shares: float = -1.0, player_share: flo
 		takes.clear()
 		race.tick(DT)
 		ticks += 1
+		for k: Kart in race.karts:
+			var on := k.fork != null and k.s >= k.fork.gore_alt and k.s < k.fork.join_alt
+			if on and not bool(on_branch.get(k, false)):
+				driven[k] = int(driven.get(k, 0)) + 1
+			on_branch[k] = on
 		if ticks % 10 == 0:
 			var state: Array = []
 			for k: Kart in race.karts:
@@ -230,6 +241,7 @@ func _run(seed_value: int, strict: bool, shares: float = -1.0, player_share: flo
 		(out["rows"] as Array).append({"name": k.display_name, "rank": k.rank, "finished": k.finished, "time": k.finish_time,
 				"laps": k.lap_times.slice(0, LAPS), "lap_sum": total, "alt_laps": int((out["finish_alt"] as Dictionary).get(k.display_name, -1)),
 				"lap_changes": int((out["finish_changes"] as Dictionary).get(k.display_name, -1)),
+				"driven": int((out["finish_driven"] as Dictionary).get(k.display_name, -1)),
 				"falls": int(st["falls"]), "respawns": int(st["respawns"]), "walls": int(st["wall_hits"]), "bumps": int(st["bumps"]),
 				"cells": int(st["cells"]), "power": int(st["power_cells"]), "pads": int(st["pads"]), "jumps": int(st["jumps"]),
 				"landings": int(st["landings"]), "analyses": race.ai_of(k).analyses, "is_player": k.is_player})
@@ -378,6 +390,7 @@ func _test_race() -> void:
 		_check(int(r["falls"]) <= 1 and int(r["respawns"]) <= 1, "%s: %d falls, %d respawns" % [who, r["falls"], r["respawns"]])
 		# every pass of the alt branch is two changes of lap, and a jump
 		_check(int(r["alt_laps"]) <= LAPS and int(r["lap_changes"]) >= 2 * int(r["alt_laps"]), "%s: %d alt laps, %d lap changes" % [who, r["alt_laps"], r["lap_changes"]])
+		_check(int(r["alt_laps"]) == int(r["driven"]), "%s: alt_laps %d, but it drove the alt branch %d times" % [who, r["alt_laps"], r["driven"]])
 		_check(int(r["jumps"]) >= int(r["alt_laps"]) and int(r["landings"]) + int(r["falls"]) >= int(r["alt_laps"]),
 				"%s: %d jumps and %d landings for %d passes of the alt branch" % [who, r["jumps"], r["landings"], r["alt_laps"]])
 		_check(int(r["analyses"]) == 2, "%s's driver analysed %d laps: the track has 2" % [who, r["analyses"]])
@@ -422,6 +435,14 @@ func _test_race() -> void:
 	_check(changes == 0 and alts == 0, "alt_share 0 for everyone: %d changes of lap, %d passes of the alt branch" % [changes, alts])
 	_check(not (d["taken"] as Dictionary).has("%d alt" % B_ALT_AIR) and not (d["pads"] as Dictionary).has("%d alt" % P_ALT),
 			"alt_share 0 for everyone: something of the alt branch was collected: %s %s" % [str(d["taken"]), str(d["pads"])])
+	# alt_laps counts the branch really driven: a kart that only touches the alt lap where
+	# the roads come together again (it changes lap by where it drives, even with alt_share
+	# 0) has not driven it. Seeds 12 and 20 have such a touch on this circuit.
+	for sd: int in [12, 20]:
+		var g := _run(sd, false, 0.0)
+		for r: Dictionary in g["rows"]:
+			_check(int(r["alt_laps"]) == int(r["driven"]), "alt_share 0, seed %d: %s has alt_laps %d but drove the alt branch %d times"
+					% [sd, r["name"], r["alt_laps"], r["driven"]])
 	# ...and everybody: everybody jumps every lap
 	var e := _run(SEED, false, 1.0)
 	var all_alt := true
