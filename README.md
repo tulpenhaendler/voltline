@@ -1,10 +1,24 @@
 # VOLTLINE
 
-A neon-wireframe anti-gravity kart racer for **Godot 4.7.2**. One track, **Coilspire
-Circuit** (2233 m): six karts, three laps, and a road that loops, corkscrews, climbs the
-outside of a tower and runs upside down under an island. Gravity always pulls toward
-the road, so you stay glued on wherever it points. Everything you see and hear is
-generated in code; there are no imported assets.
+A neon-wireframe anti-gravity kart racer for **Godot 4.7.2**. Six karts, three laps,
+two tracks, and gravity that always pulls toward the road, so you stay glued on
+wherever it points. Everything you see and hear is generated in code; there are no
+imported assets.
+
+- **Coilspire Circuit** (2233 m): a power grid in orbit, pure neon wireframe. The road
+  loops, corkscrews, climbs the outside of a tower and runs upside down under an island.
+- **Neo Taipei** (2597 m): a night city, cel-shaded, with the neon grid kept on the road
+  to steer by. Through the Dragon Gate and the nave of the Lantern Temple, down the Jade
+  Garden's terraces, through a moon gate and over the rail-less Koi Bridge, straight up
+  one tower face, across the Sky Bridge 82 m up and down the other, round the river, and
+  into the **Night Market**, where the road **splits**: Market Street runs at street level
+  between food trucks, carts and stalls under strings of lanterns; the Lantern Skyway
+  climbs onto the rooftops, jumps a 14 m gap over an alley (a Power Cell hangs in the
+  gap) and crosses an open roof with no rails. Then the loop inside a Ferris wheel, a
+  barrel roll through a cloud of sky lanterns, and the hairpin round the dragon.
+
+On the title screen, **Left / Right** (pad: **LB / RB** or the D-pad) change the track; the
+race behind the title card switches to it, and the choice is remembered.
 
 ## Run it
 
@@ -34,6 +48,7 @@ on a gamepad) starts.
 | Pause | Esc / P | Start |
 | Mute / Fullscreen | M / F | |
 | Start, race again | Enter | A / Start |
+| Change track (title screen) | Left / Right, A / D | LB / RB, D-pad left / right |
 | In the pause menu: restart race / quit to title | Backspace / Q | Y / Back |
 | Settings (on the title screen and in the pause menu) | O | X |
 | Quit the game (on the title screen) | Esc / Q | Back |
@@ -134,10 +149,20 @@ Godot --headless --path . --script res://kart/tools/drift_corners.gd -- hand=1
 **Overdrive.** The meter in the bottom-left corner is charged only by batteries:
 
 - **Cell** — small, green: **+15 %**
-- **Power Cell** — large, gold, with a beacon: **+30 %**. Five per lap: two on the set
-  pieces (the top of the loop, mid-air over the Spark Gap) and three on risky lines
-  (against the rail round the Coilspire, on the open edge of Live Wire, deep in the
-  hairpin apex)
+- **Power Cell** — large, gold, with a beacon: **+30 %**. On Coilspire five per lap: two
+  on the set pieces (the top of the loop, mid-air over the Spark Gap) and three on risky
+  lines (against the rail round the Coilspire, on the open edge of Live Wire, deep in the
+  hairpin apex). On Neo Taipei six: the top of the Ferris loop, mid-air over the
+  Skyway's gap, the open edge of the Koi Bridge, against the inner rail of the Riverside
+  Sweep, a chicane apex in Market Street and deep in the Dragon Hairpin
+
+**The fork in the Night Market.** About 90 m before it, arrows painted on the road
+point MARKET left and SKYWAY right; keep to that half of the road and the kart takes
+that branch (until the two roads part, you can still change your mind by crossing the
+dashed line). **Market Street** is safe and has more Cells; the **Lantern Skyway** is a
+touch quicker for a clean run and has the mid-air Power Cell, but its gap needs about
+110 km/h and its roof has no rails. The computer karts pick a branch per lap, the
+better ones the Skyway more often.
 
 At 100 % press *Overdrive*: +55 % top speed on top of any other boost and double
 acceleration, draining the meter over 5 seconds. Batteries collected while it runs
@@ -162,13 +187,24 @@ with Vulkan (Forward+), falling back to Direct3D 12 and then OpenGL.
 ## Tests
 
 ```sh
-tools/test.sh                # import + every tests/test_*.gd headless (about 4 minutes)
+tools/test.sh                # import + every tests/test_*.gd headless (about 10 minutes)
 tools/test.sh . race_        # only the tests whose file name contains "race_"
 ```
 
 A test is a script run with `Godot --headless --path . --script res://tests/<name>.gd`
 that prints `TEST <name>: PASS`. The race tests:
 
+- `test_race_taipei` — the same on Neo Taipei, two seeds: everyone finishes, both
+  branches of the fork are used, falls stay rare, every battery is reachable.
+- `test_race_fork`, `test_kart_ai_fork`, `test_kart_fork`, `test_core_fork` — the fork on
+  a small test circuit: karts change lap by where they drive with no jump in position or
+  speed, laps and ranks count in main-lap metres, batteries and pads belong to their
+  branch, the computer drivers choose and keep a branch, the race replays exactly.
+- `test_race_levels` — the level select on the real `main.tscn`: changing track on the
+  title, the race on the new track, the choice saved and restored.
+- `test_level_taipei_*` — Neo Taipei's lap against its brief (`_layout`), the sky, the
+  street and each piece of scenery, and the whole level (`_build`): nothing of the
+  scenery inside the space the karts and the camera drive through, on either branch.
 - `test_race_full` — six karts, three laps through `RaceManager.tick()`; prints the
   per-kart table; checks finishing, lap times, respawns, batteries, Overdrive, all three
   drift stages, ranks, every section driven on the road, and that a seed replays exactly.
@@ -218,7 +254,7 @@ VOLTLINE_AUTOPILOT=1 SHOT_PART=lap SHOT_DIR=/abs/dir \
 idea at 1920x1080 with the HUD in gamepad mode (parts in its header), and
 `tests/shot_race_perf.tscn` prints what a frame costs the main thread. Environment switches for automated runs
 (normal play sets none): `VOLTLINE_AUTOPILOT=1` puts the player's kart on its AI,
-`VOLTLINE_AUTOSTART=1` skips the title, `VOLTLINE_QUIT_AFTER=<seconds>` prints the frame
+`VOLTLINE_AUTOSTART=1` skips the title, `VOLTLINE_LEVEL=neo_taipei` starts on that track, `VOLTLINE_QUIT_AFTER=<seconds>` prints the frame
 time and quits, `VOLTLINE_VSYNC=0` switches vsync off for that measurement. Runs with
 one of the first three (or `VOLTLINE_WINDOWED=1`), the screenshot scenes and all
 headless runs leave your settings file alone (they start from the defaults and save
@@ -231,8 +267,9 @@ nothing); `VOLTLINE_SETTINGS=<file>` gives a run a settings file of its own. `SH
 | Folder | What is in it |
 |---|---|
 | `main.tscn`, `main.gd` | The game: builds everything, the flow (title, countdown, race, results), menu keys, the settings menu's input, applying the settings |
-| `core/` | `TrackPath` (the sampled road and its coordinate system), `TrackBuilder` (the turtle that lays track), `Wire` (the wireframe look: meshes, materials, shaders), `GameSettings` (the settings and their file), `GameWindow` (fullscreen, screens), `StereoRig` (side-by-side picture for 3D glasses) |
-| `level/` | Coilspire Circuit: `coilspire_layout.gd` (the lap and what sits on it), `track_mesher.gd`, `scenery.gd`, `sky.gd`, `battery.gd`, shaders; `Level` builds it all |
+| `core/` | `TrackPath` (the sampled road and its coordinate system), `TrackBuilder` (the turtle that lays track), `TrackFork` (a road that splits and rejoins), `Wire` (the wireframe look: meshes, materials, shaders), `GameSettings` (the settings and their file), `GameWindow` (fullscreen, screens), `StereoRig` (side-by-side picture for 3D glasses) |
+| `level/` | `Level` builds a level by id from `LevelCatalog`. Coilspire Circuit: `coilspire_layout.gd` (the lap and what sits on it), `track_mesher.gd`, `scenery.gd`, `sky.gd`. Shared: `battery.gd`, `LevelMat` (materials, the cel-shading ones too), `WireBuf` / `ToonBuf` (geometry buffers), `StrokeFont` (lettering) and the shaders |
+| `level/taipei/` | Neo Taipei: `taipei_layout.gd` (both laps of the fork, placements), `taipei_dresser.gd` (puts the pieces together), `taipei_sky.gd`, and one file per piece: `taipei_street`, `_temple`, `_garden`, `_market`, `_landmarks`, `_city` (with their `street_*`, `temple_*` ... helpers); `level/tools/taipei_report.gd` prints the lap's tables and solves its closing numbers |
 | `kart/` | `Kart` (physics in track coordinates, drift, boosts, Overdrive), `KartTuning` (every number), `KartModel`, `KartFx`, `ChaseCamera`, `PlayerDriver`, `AIDriver`, `GameInput` |
 | `race/` | `RaceManager` (grid, countdown, laps, ranks, finish, pads, kart-to-kart bumps), `BatteryField` (pickups and their 6 s respawn), `RaceRoster` (the six racers and their pace), `ScriptDriver` (scripted player), `FrameMeter`; `race/tools/` holds the tuning tools |
 | `ui/` | `Hud`: gauges, minimap, countdown, banners, title / results / pause / settings cards, all vector-drawn; `SettingsMenu`: the rows of the settings menu and what they say |
@@ -242,5 +279,5 @@ nothing); `VOLTLINE_SETTINGS=<file>` gives a run a settings file of its own. `SH
 
 Tuning the field: `race/race_roster.gd` holds each computer kart's skill, top speed,
 battery appetite and rest. `race/tools/calibrate.gd` runs whole races headless and
-prints the table (`-- human=casual|ace|auto seed=N runs=N`); `race/tools/solo_probe.gd`
+prints the table (`-- human=casual|ace|auto seed=N runs=N level=neo_taipei`); `race/tools/solo_probe.gd`
 times one kart section by section.
