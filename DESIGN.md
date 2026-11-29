@@ -1156,3 +1156,138 @@ puts the kart on the main lap.
 
 `core/demo_fork.gd` (`DemoFork.build() -> TrackPath`) is a small test circuit with one
 fork (flat main branch, alt branch with a climb and a gap), for the tests of all this.
+
+---
+
+## 13. Levels and the level select (level owner + integration)
+
+The game has more than one level. A level is an entry of `LevelCatalog`
+(`level/level_catalog.gd`):
+
+```gdscript
+class_name LevelCatalog
+const COILSPIRE := &"coilspire"
+const NEO_TAIPEI := &"neo_taipei"
+const DEFAULT := COILSPIRE
+static func ids() -> Array[StringName]              # in menu order
+static func has(id: StringName) -> bool
+static func title(id: StringName) -> String         # "Coilspire Circuit", "Neo Taipei"
+static func layout(id: StringName) -> Script        # the layout script (statics, see below)
+static func dresser(id: StringName) -> Script       # the script whose static dress(level) builds what you see, or null: Coilspire's own
+static func index_of(id: StringName) -> int         # -1 if unknown
+static func id_at(index: int) -> StringName         # wraps round
+static func register(id: StringName, entry: Dictionary) -> void    # tests add small levels: {title, layout, dresser}
+static func unregister(id: StringName) -> void
+```
+
+A **layout** is a script with these statics (duck-typed; `CoilspireLayout` is the model):
+`TRACK_NAME`, `SECTIONS` (`[[mark, display name], ...]` of the main lap), `track() ->
+TrackPath` (cached; with `forks` linked if it has any), `features() -> Dictionary`,
+`placements(t) -> Dictionary` (`batteries`, `boost_pads`, `grid_slots`, `sections`, and
+`section_names`: mark -> display name for every mark of every lap), `drive_hints(t) ->
+Dictionary`. A **dresser** has `static func dress(level: Level) -> void`: it adds the
+environment, light, road and scenery under the level (the level has `track`, `features`
+and the placements by then; `Level` itself adds the battery nodes afterwards, on the lap
+each battery is on).
+
+`Level` gains `var level_id: StringName = LevelCatalog.DEFAULT` (set before `build()`),
+and every static takes the id last, defaulting to Coilspire, so all existing calls mean
+what they meant: `Level.make_track(id)`, `make_placements(t, id)`, `make_features(id)`,
+`make_hints(t, id)`.
+
+`main.gd` builds the level of `settings.level` (a whole number: the index in
+`LevelCatalog.ids()`; `VOLTLINE_LEVEL=<id>` overrides it for a run) and can rebuild the
+world for another one from the title screen: `load_level(id)` frees `World` (level, race,
+karts, camera), builds it again and re-binds the HUD, the audio wiring and the stereo
+rig. The title card shows the track with arrows; left / right (A D, arrows, D-pad,
+stick) change it while the title is up, the attract race behind the card then runs on
+the new level, and the choice is saved with the settings.
+
+---
+
+## 15. Neo Taipei (level owner)
+
+A night city: neon boulevard, a temple, a classical garden, twin towers with a bridge
+between them, a river, a night market, a Ferris wheel, sky lanterns, a dragon. It is the
+first level that is **not pure wireframe**: buildings, carts, trees, water and the road
+itself are cel-shaded (flat colour bands with ink outlines, §14), and neon, lanterns
+and road paint glow as the wire lines do on Coilspire. The road keeps what the player
+positions the kart by: lane lines, edge lines, cross lines at a fixed spacing, a bold
+line and a sign at every section, kerbs and chevron boards on the bends.
+
+World frame as on Coilspire: the start line is at the origin, the start straight runs
+north (-Z), +X is east, the street level is y = 0. The lap is clockwise, about 2450 m.
+Top view (not to scale):
+
+```
+ north (-Z)
+   ^      Dragon Gate   Lantern Temple    Jade Garden     Sky Bridge (up a tower, across, down the other)
+   |        .---------[steps, hall]----~~S~~--koi bridge--|^|=======|v|-----.
+   |       /  z = -220                                                       \   Riverside
+   |      |                                                                   |  Sweep
+   | Neon |            Scooter       Lantern      Ferris     NIGHT MARKET     |  (180 deg, R 80)
+   | Boul-|            Turn          Festival     Loop    .--Lantern Skyway--./
+   | evard|  Dragon   .--------------(corkscrew)---(O)---<                   >---'  z = -60
+   |      |  Run     /  z = -38                           '--Market Street---'
+   | s=0 -+-   |    |                                      (the fork: skyway north, street south)
+   |      |    v    |
+   |       \_Dragon_/   x = 76
+   |        Hairpin
+   +-----------------------------------------------------------------------------> east (+X)
+```
+
+### The lap, in order (numbers are starting points: adjust freely, keep every beat)
+
+| # | Mark (main lap) | Display name | What the road does |
+|---|---|---|---|
+| 1 | `start` | Neon Boulevard | 100 m before the line and 150 m after it, straight, half-width 10 narrowing to 8 |
+| 2 | `dragon_gate` | Dragon Gate | right 90 deg, radius 70, banked 14: through the temple's gate (drift: SURGE) |
+| 3 | `temple` | Lantern Temple | up the temple steps (pitch +10, 22 m, pitch -10: about 6.5 m) onto a terrace, 90 m straight through the hall (columns either side, roof above) |
+| 4 | `jade_garden` | Jade Garden | S-bends left 45, right 90, left 45 at radius 42, banked 10, descending back to y = 0; through the moon gate; then the **Koi Bridge**: 70 m, half-width 6, **no rails**, a gentle hump, over the pond |
+| 5 | `sky_bridge` | Sky Bridge | boost pad, then pitch +90 (radius 28) up the face of the east tower, 36 m straight up, pitch -90 (radius 18) onto the bridge 82 m up, 70 m level, pitch -90, 36 m straight down the west tower's far face, pitch +90 back to the street |
+| 6 | `riverside` | Riverside Sweep | right 180 deg, radius 80, banked 16, along the river (drift: PLASMA) |
+| 7 | `night_market` | Night Market | 50 m approach under the market arch, then **the fork** (below), then 40 m |
+| 8 | `ferris_loop` | Ferris Loop | boost pad, vertical loop of radius 22 inside the Ferris wheel, leaving 22 m to the left; Power Cell at the top |
+| 9 | `lantern_festival` | Lantern Festival | 360 deg barrel roll over 100 m among the sky lanterns |
+| 10 | `dragon_hairpin` | Dragon Hairpin | left 90 (radius 45, the Scooter Turn), the 100 m Dragon Run south beside the boulevard with two boost pads, then right 180, radius 38, banked 20, half-width 10, round the dragon (drift: PLASMA), onto the boulevard |
+
+**The fork** (heading west; main = left = south, alt = right = north; all flat until the
+roads are apart):
+
+- **Market Street** (main lap, mark `night_market` runs on): S-bend out to the left
+  (turn 22 deg at radius 60, 12 m straight, turn back: about 13 m off the axis), narrows
+  to half-width 6.5, a chicane between the stalls (12 / 24 / 12 deg at radius 55), a boost
+  pad, Cells on alternating sides, widens, S-bend back. Safe, tight, the more batteries.
+- **Lantern Skyway** (alt lap, mark `lantern_skyway` at the split): S-bend out to the
+  right, boost pad up a ramp (pitch 15 deg, about 9 m up) onto the roofs of the market's
+  shophouses, a kicker and a **gap** of 12 to 14 m over the cross alley with a Power Cell
+  in mid-air (clearable at 40 m/s without a boost; a kart that misses respawns past it),
+  50 m of roof with **no rails** at half-width 6, down a ramp, S-bend back. Shorter in time
+  for a clean run, a fall for a clumsy one.
+- One straight of each branch is solved so both reach the merge with the same
+  transform; `TrackFork.link(main, alt)` does the rest.
+
+Constraints: centre-line turn radius >= 26 m (the fork's S-bends >= 50 m), vertical
+radius >= 18 m, the 360 deg twist over >= 90 m; far-apart parts of one lap keep >= 14 m
+clear of each other (centre lines; the two branches of the fork are compared with each
+other only beyond the gores, and must be >= 20 m apart there); the last 80 m before the
+line and the first 100 m after it are straight; every gap is clearable at top speed
+without a boost and karts that miss respawn past it; the program ends 30 m straight
+behind its own start (three solved parameters, as on Coilspire). Rails everywhere except
+the Koi Bridge and the skyway's open roof. Batteries per lap (both branches counted):
+16-22 Cells and 5-6 Power Cells (top of the Ferris loop, mid-air over the skyway gap,
+the open edge of the Koi Bridge, deep in the hairpin apex, against the inner rail of the
+Riverside Sweep, and one of the layout's choosing). Boost pads: 6-9.
+
+### Layout API (`level/taipei/taipei_layout.gd`, `class_name TaipeiLayout`)
+
+The statics of §13, plus `alt_track() -> TrackPath`, `fork() -> TrackFork`,
+`alt_features() -> Dictionary` (alt-lap `s`), and in `features()` (main-lap `s`):
+`gate_in gate_out · steps_in hall_in hall_out · garden_1 garden_2 garden_3 garden_out
+moon_gate bridge_in bridge_out · sky_in sky_up_in sky_up_out deck_in deck_out sky_down_in
+sky_down_out sky_out · river_in river_out · market_arch fork_split street_in chicane_in
+chicane_out street_out fork_merge · loop_in loop_out · cork_in cork_out · turn_in turn_out
+run_in hair_in hair_out`; in `alt_features()`: `fork_split ramp_up_in roof_in kicker gap
+landing open_in open_out ramp_down_in ramp_down_out fork_merge`. `drive_hints(t)` works for
+either lap (`no_rail`, `gaps`, `corners`, `blind`: the two crests of the Sky Bridge,
+`inverted`: none).
