@@ -1544,8 +1544,8 @@ fork parameters after a change to `TaipeiLayout.P`).
   MRT, the blocks between and beyond). `TaipeiKit.corridor_report()` checks that nothing
   of the scenery is inside the space the karts and the camera use on either lap
   (`|x| < half_width + 2.2`, `-0.2 < h < 7.5`); `tests/test_level_taipei_build.gd` runs it
-  over every piece. Without the city the level is about 310,000 triangles and builds
-  in under a second.
+  over every piece. The whole level is about 376,000 triangles (budget 420,000) and
+  builds in about 0.9 s headless.
 - **Not verified**: anything on the Forward+ renderer (Vulkan, Metal, D3D12). Every
   picture of this level was rendered with the OpenGL Compatibility renderer in software;
   the toon shader's colour handling has a branch for Forward+ written from theory
