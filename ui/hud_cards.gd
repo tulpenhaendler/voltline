@@ -19,6 +19,9 @@ const SETTINGS_W := 1000.0        # settings card: its width
 const SETTINGS_ROW_H := 50.0      # ...the height of one row of its list
 const SETTINGS_TEXT_W := 880.0    # ...the widest a line of explanation may be (between the two rules)
 const SETTINGS_HINT_SIZE := 20    # ...and the size it is set in (small labels are 20 units or more: the 7 inch screen)
+const TRACK_SIZE := 32            # title card: the size of the track's name
+const TRACK_ARROW_GAP := 46.0     # ...the space between the name and the selector's arrows
+const TRACK_ARROW_REACH := 216.0  # ...and how far from the middle the arrows stand at least (a name of 340 units fits between them)
 
 ## Controls, straight from the input table in DESIGN.md section 6:
 ## [action, keys, gamepad buttons, accent colour or null]
@@ -57,7 +60,7 @@ func refresh() -> void:
 		add_child(_live)
 	_live.queue_redraw()
 	var sig: Array = [size, hud.game_title, hud.tagline, hud.track_title, hud.total_laps, hud.kart_count, hud.race != null,
-			hud.pad_mode, hud.drift_key, hud.overdrive_key, hud.settings_key, hud.drift_hold]
+			hud.pad_mode, hud.drift_key, hud.overdrive_key, hud.settings_key, hud.drift_hold, hud.track_count]
 	if sig != _sig:
 		_sig = sig
 		queue_redraw()
@@ -127,8 +130,9 @@ func _title() -> void:
 		var dir := -1.0 if side == 0 else 1.0
 		D.line(self, Vector2(cx + dir * (tag_w * 0.5 + 18.0), yb + 237.0), Vector2(cx + dir * (tag_w * 0.5 + 220.0), yb + 237.0),
 				D.with_alpha(D.CYAN, 0.8), 2.0)
+	# the track (with more than one to choose from, the live layer puts an arrow either side of it)
 	var track_line := hud.track_title.to_upper()
-	D.glow_text(self, Vector2(cx, yb + 292.0), track_line, 32, D.MAGENTA.lerp(Color.WHITE, 0.25), D.MAGENTA, D.CENTER)
+	D.glow_text(self, Vector2(cx, yb + 292.0), track_line, TRACK_SIZE, D.MAGENTA.lerp(Color.WHITE, 0.25), D.MAGENTA, D.CENTER)
 	if hud.race != null:
 		var sub := "%d LAPS" % hud.total_laps
 		if hud.kart_count > 0:
@@ -141,8 +145,13 @@ func _title() -> void:
 	_panel_overdrive(_panel_rect(2))
 	var first_panel := _panel_rect(0)
 	_controls(Rect2(first_panel.position.x, yb + 562.0, first_panel.size.x * 3.0 + 44.0, 196.0))
-	# the way into the settings menu, under the prompt (which is on the live layer)
-	_rich(Vector2(cx, yb + 868.0), [["k", hud.settings_key, D.INK], ["t", "  settings", D.INK]], 19, null, D.CENTER)
+	# under the prompt (which is on the live layer): the way into the settings menu, and
+	# before it, when there is another track, the buttons that change the track
+	var hint: Array = [["k", hud.settings_key, D.INK], ["t", "  settings", D.INK]]
+	if hud.track_count > 1:
+		var change: Array = [["k", "LB", D.INK], ["k", "RB", D.INK]] if hud.pad_mode else [["k", "<", D.INK], ["k", ">", D.INK]]
+		hint = change + [["t", "  change track", D.INK], ["t", "      ", D.DIM]] + hint
+	_rich(Vector2(cx, yb + 868.0), hint, 19, null, D.CENTER)
 
 
 # The live layer: the bolt's flicker, the three little animations, the prompt.
@@ -187,8 +196,23 @@ func _title_live() -> void:
 	D.battery(self, Rect2(r.position + Vector2(20.0, 124.0 - bob), Vector2(40.0, 28.0)), D.POWER, 3, 3)
 	D.text(self, r.position + Vector2(70.0, 146.0 - bob), "+30%", 21, D.POWER, D.LEFT, D.display_font(), 0.0)
 
-	# prompt
+	# the track selector: an arrow either side of the track's name. They keep their place
+	# as the names go by (only a very long name pushes them further out)
 	var beat := 0.5 + 0.5 * sin(t * 4.0)
+	if hud.track_count > 1:
+		var name_w := D.text_width(hud.track_title.to_upper(), TRACK_SIZE, D.display_font())
+		var reach := maxf(name_w * 0.5 + TRACK_ARROW_GAP, TRACK_ARROW_REACH)
+		var arrow_col := D.MAGENTA.lerp(Color.WHITE, 0.25)
+		for side in 2:
+			var dir := -1.0 if side == 0 else 1.0
+			# solid, on a dark edge: the race goes by behind them, full of lines of their colour
+			var mid := Vector2(cx + dir * (reach + 5.0 * beat), yb + 281.0)
+			var arrow := PackedVector2Array([mid + Vector2(dir * 11.0, 0.0), mid + Vector2(-dir * 7.0, -12.0), mid + Vector2(-dir * 7.0, 12.0)])
+			draw_polyline(PackedVector2Array([arrow[0], arrow[1], arrow[2], arrow[0]]), D.with_alpha(D.BG, 0.7), 9.0)
+			draw_colored_polygon(arrow, D.with_alpha(arrow_col, 0.75 + 0.25 * beat))
+			D.polyline(self, arrow, D.with_alpha(arrow_col, 0.75 + 0.25 * beat), 1.5, 1.0, true)
+
+	# prompt
 	var prompt_w := D.glow_text(self, Vector2(cx, yb + 822.0), hud.title_prompt, 30, D.with_alpha(Color.WHITE, 0.78 + 0.22 * beat), D.CYAN, D.CENTER)
 	for side in 2:
 		var dir := 1.0 if side == 0 else -1.0

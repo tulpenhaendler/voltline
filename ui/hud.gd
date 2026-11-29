@@ -40,6 +40,7 @@ const MAP_TILT := 0.5            # radians the minimap camera leans back from st
 # --- texts the game may change -------------------------------------------------------
 var game_title: String = "VOLTLINE"
 var track_title: String = "Coilspire Circuit"
+var track_count: int = 1          # how many tracks there are to choose from: with more than one the title card shows the selector
 var tagline: String = "ANTI-GRAVITY KART RACING"
 var title_prompt: String = "PRESS  ENTER  TO  START"
 var results_prompt: String = "PRESS  ENTER  TO  RACE  AGAIN"
