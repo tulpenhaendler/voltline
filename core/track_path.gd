@@ -12,6 +12,10 @@ extends RefCounted
 ## quad between sample i and i + 1 exists / has a rail". has_surface() and has_wall()
 ## use the same rule, so a mesh built per interval agrees exactly with the queries.
 ##
+## A wall byte is WALL_NONE, WALL_RAIL or WALL_SOFT. TrackBuilder only writes the first
+## two; WALL_SOFT is written by TrackFork.link() where the other branch of a fork lies
+## beyond the edge (DESIGN.md section 12).
+##
 ## Instances are produced by TrackBuilder.build(); treat every field as read-only.
 
 const PROJECT_MAX_ITER := 16
@@ -33,6 +37,12 @@ const MAX_CONNECTOR_LENGTH := 400.0
 const RAIL_FLARE_LENGTH := 12.0
 const RAIL_FLARE_OUT := 1.45       ## kart radius + the overhang an open edge allows (KartTuning)
 
+# Values of a wall byte (wall_l / wall_r). "Is this edge a fall?" is == WALL_NONE,
+# "is there a rail?" is == WALL_RAIL; a soft edge is neither.
+const WALL_NONE := 0               ## open edge: nothing there, a kart that slides off falls
+const WALL_RAIL := 1               ## solid rail
+const WALL_SOFT := 2               ## no rail and no drop: the other branch of a fork continues beyond this edge
+
 var ds: float = 1.0                ## sample spacing (about 1.0 m, exactly length / count when closed)
 var count: int = 0                 ## samples; closed: index count wraps to 0
 var length: float = 0.0
@@ -43,13 +53,14 @@ var up: PackedVector3Array         ## unit
 var right: PackedVector3Array      ## unit, = fwd.cross(up)
 var half_width: PackedFloat32Array
 var surface: PackedByteArray       ## 1 = road, 0 = gap (no road: jump); per interval
-var wall_l: PackedByteArray        ## 1 = solid rail on the left edge; per interval
+var wall_l: PackedByteArray        ## WALL_* of the left edge (1 = solid rail); per interval
 var wall_r: PackedByteArray
 var curv_yaw: PackedFloat32Array   ## 1/m, + = bends left (about `up`)
 var curv_pitch: PackedFloat32Array ## 1/m, + = concave (valley / inside loop)
 var curv_twist: PackedFloat32Array ## rad/m, + = road rolls right (clockwise seen from behind)
 var marks: Dictionary = {}         ## String -> s
 var build_report: Dictionary = {}  ## see TrackBuilder.build()
+var forks: Array = []              ## TrackFork, in lap order. Only on a main lap; empty on every other track
 
 # sorted marks cache (filled by finalize())
 var _mark_names: PackedStringArray = PackedStringArray()
@@ -199,19 +210,33 @@ func has_surface(s: float) -> bool:
 	return surface[_i0] != 0
 
 
-## side: -1 = left edge, +1 = right edge.
+## True where the edge has a solid rail. side: -1 = left edge, +1 = right edge.
 func has_wall(s: float, side: int) -> bool:
 	_locate(s)
-	return (wall_l[_i0] if side < 0 else wall_r[_i0]) != 0
+	return (wall_l[_i0] if side < 0 else wall_r[_i0]) == WALL_RAIL
+
+
+## True where the edge is soft: no rail and no drop, the other branch of a fork is
+## beyond it (the overlap zones of a fork, see TrackFork).
+func is_soft(s: float, side: int) -> bool:
+	_locate(s)
+	return (wall_l[_i0] if side < 0 else wall_r[_i0]) == WALL_SOFT
+
+
+## The wall byte (WALL_NONE / WALL_RAIL / WALL_SOFT) of the interval s lies in.
+func edge_at(s: float, side: int) -> int:
+	_locate(s)
+	return wall_l[_i0] if side < 0 else wall_r[_i0]
 
 
 ## Metres the rail on `side` stands outside the road edge at s: 0 along a rail (and
 ## where there is none), RAIL_FLARE_OUT at the first metre of a rail that begins after
-## an edge without one, falling to 0 over RAIL_FLARE_LENGTH (see the constants).
-## The rail is at |x| = half_width_at(s) + rail_out_at(s, side).
+## an open edge or a gap, falling to 0 over RAIL_FLARE_LENGTH (see the constants). A
+## rail that begins after a soft edge (the gore of a fork, the end of its merge) has
+## no flare. The rail is at |x| = half_width_at(s) + rail_out_at(s, side).
 func rail_out_at(s: float, side: int) -> float:
 	_locate(s)
-	if (wall_l[_i0] if side < 0 else wall_r[_i0]) == 0:
+	if (wall_l[_i0] if side < 0 else wall_r[_i0]) != WALL_RAIL:
 		return 0.0
 	if _flare_l.size() != count:
 		_build_flares()
@@ -237,13 +262,14 @@ func _build_flares() -> void:
 		var flags := wall_l if side == 0 else wall_r
 		var out := _flare_l if side == 0 else _flare_r
 		for i in count:
-			if flags[i] == 0:
+			if flags[i] != WALL_RAIL:
 				continue
-			# a rail starts at interval i when the interval before it has none (an open
-			# strip simply begins with its rails: no flare at its first sample)
+			# a rail starts with a flare at interval i when the edge before it is open (an
+			# open strip simply begins with its rails: no flare at its first sample). After
+			# a soft edge there is road beyond the rail's end, not a drop: no flare
 			if i == 0 and not closed:
 				continue
-			if flags[(i - 1 + count) % count] != 0:
+			if flags[(i - 1 + count) % count] != WALL_NONE:
 				continue
 			for k in reach + 1:
 				var j := i + k
