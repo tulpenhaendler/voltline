@@ -12,6 +12,7 @@ extends RefCounted
 ##
 ## It only holds the values. What a value does is main.gd's business (StereoRig, the
 ## window, PlayerDriver, AudioDirector); how it is shown is ui/settings_menu.gd's.
+## `level` is not a row of that menu: it is the level chosen on the title screen.
 
 ## A value has changed. Not emitted when a value is set to what it already is.
 signal changed(key: StringName)
@@ -31,14 +32,15 @@ const SCREEN_ANY := -1               ## screen: not chosen, the window stays whe
 
 ## Every key, in the order the file lists them.
 const KEYS: Array[StringName] = [&"sbs_mode", &"sbs_depth", &"swap_eyes", &"screen", &"fullscreen",
-		&"drift_tap", &"vibration", &"sound"]
+		&"drift_tap", &"vibration", &"sound", &"level"]
 ## Lowest and highest value of the keys that are numbers.
-const RANGES: Dictionary = {&"sbs_mode": [SBS_OFF, SBS_HALF], &"sbs_depth": [0, 2], &"screen": [SCREEN_ANY, 31]}
+const RANGES: Dictionary = {&"sbs_mode": [SBS_OFF, SBS_HALF], &"sbs_depth": [0, 2], &"screen": [SCREEN_ANY, 31],
+		&"level": [0, 15]}
 
 ## What load() falls back to, key by key. The game may change an entry before load()
 ## (an exported build starts fullscreen, a run from the editor does not).
 var defaults: Dictionary = {&"sbs_mode": SBS_OFF, &"sbs_depth": 1, &"swap_eyes": false, &"screen": SCREEN_ANY,
-		&"fullscreen": false, &"drift_tap": true, &"vibration": true, &"sound": true}
+		&"fullscreen": false, &"drift_tap": true, &"vibration": true, &"sound": true, &"level": 0}
 
 var path: String = ""                ## the file; empty = this run keeps its settings in memory only
 var dirty: bool = false              ## a value has changed since the last load() or save()
@@ -86,6 +88,12 @@ var sound: bool = true:              ## false = everything muted
 		if v != sound:
 			sound = v
 			_announce(&"sound")
+var level: int = 0:                  ## the level chosen on the title screen: its place in LevelCatalog.ids() (one that is not there: the first)
+	set(v):
+		v = clampi(v, 0, int(RANGES[&"level"][1]))
+		if v != level:
+			level = v
+			_announce(&"level")
 
 var _quiet: bool = false
 

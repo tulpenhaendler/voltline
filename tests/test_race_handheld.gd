@@ -166,7 +166,7 @@ func _test_prompts() -> void:
 	await _frames(2)
 	_check(_hud.drift_key == "SPACE" and _hud.overdrive_key == "E" and _hud.respawn_key == "R",
 			"keyboard mode: drift / Overdrive / respawn prompts are %s / %s / %s" % [_hud.drift_key, _hud.overdrive_key, _hud.respawn_key])
-	_tap(JOY_BUTTON_DPAD_LEFT)
+	_tap(JOY_BUTTON_DPAD_UP)
 	await _frames(2)
 	_check(_hud.pad_mode and _hud.drift_key == "A", "a pad button did not bring the pad prompts back")
 

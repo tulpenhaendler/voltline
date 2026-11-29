@@ -610,6 +610,25 @@ func _test_parts() -> void:
 	for _i in 3:
 		await _step(3)
 	_check(counter[0] >= 1, "switching the input device did not repaint the title card's controls")
+	# so does another track, and so does the selector coming (a second track to choose
+	# from): its arrows are on the live layer, its buttons in the hint line of the still one
+	var painted: int = counter[0]
+	_hud.track_title = "Demo Loop"
+	for _i in 3:
+		await _step(3)
+	_check(counter[0] == painted + 1, "a new track title repainted the title card's still layer %d times, once expected" % (counter[0] - painted))
+	painted = counter[0]
+	_hud.track_count = 2
+	for _i in 3:
+		await _step(3)
+	_check(counter[0] == painted + 1, "a second track to choose from repainted the title card's still layer %d times, once expected" % (counter[0] - painted))
+	painted = counter[0]
+	_hud.pad_mode = not _hud.pad_mode                   # the selector with the other device's buttons
+	for _i in 10:
+		await _step(3)
+	_check(counter[0] == painted + 1, "the title card with the selector: %d repaints of the still layer in 10 frames after a change of device" % (counter[0] - painted))
+	_hud.track_title = "Coilspire Circuit"
+	_hud.track_count = 1
 	_hud.pad_mode = false
 	_hud.drift_key = "SPACE"
 	_hud.show_title(false)

@@ -1,15 +1,21 @@
 extends Node3D
-## Windowed screenshot tour of Coilspire Circuit (never run by tools/test.sh):
+## Windowed screenshot tour of a level (never run by tools/test.sh):
 ##   SHOT_DIR=/abs/dir $GODOT --path . --audio-driver Dummy --resolution 1280x720 \
 ##       --position 60,60 res://tests/shot_level_tour.tscn
-## Saves level_<nn>_<name>.png: a view from just behind and above the road in the
-## middle of every section (camera up = road up, like the chase camera), plus
+## Coilspire Circuit, unless SHOT_LEVEL=<an id of LevelCatalog> names another level.
+## Coilspire: saves level_<nn>_<name>.png: a view from just behind and above the road in
+## the middle of every section (camera up = road up, like the chase camera), plus
 ## establishing shots of the whole circuit, the Coilspire, the loop and other set
-## pieces. SHOT_ONLY=name,name limits the run to shots whose name contains one of
-## the given words. Quits by itself.
+## pieces.
+## Another level: saves <id>_<nn>_<name>.png: the same view in the middle of every
+## section (and of the other branch of every fork), then the whole lap from a corner
+## above it and from straight above, north up.
+## SHOT_ONLY=name,name limits the run to shots whose name contains one of the given
+## words. Quits by itself.
 
 var _dir: String
 var _only: PackedStringArray
+var _prefix: String = "level"        # what the file names begin with
 var _level: Level
 var _track: TrackPath
 var _cam: Camera3D
@@ -24,18 +30,30 @@ func _ready() -> void:
 	var only := OS.get_environment("SHOT_ONLY")
 	if not only.is_empty():
 		_only = only.split(",")
+	var id := StringName(OS.get_environment("SHOT_LEVEL"))
+	if id.is_empty():
+		id = LevelCatalog.DEFAULT
+	if not LevelCatalog.has(id):
+		print("shot_level_tour: there is no level '%s' (the levels are %s)" % [id, str(LevelCatalog.ids())])
+		get_tree().quit(1)
+		return
 	var t0 := Time.get_ticks_msec()
 	_level = Level.new()
+	_level.level_id = id
 	add_child(_level)
 	_level.build()
 	_track = _level.track
-	print("level built in %d ms: %s" % [Time.get_ticks_msec() - t0, str(_level.stats())])
+	print("level '%s' built in %d ms: %s" % [id, Time.get_ticks_msec() - t0, str(_level.stats())])
 	_cam = Camera3D.new()
 	_cam.near = 0.2
 	_cam.far = 4000.0
 	add_child(_cam)
 	_cam.make_current()
-	_run()
+	if id == LevelCatalog.COILSPIRE:
+		_run()
+	else:
+		_prefix = String(id)
+		_run_any()
 
 
 func _run() -> void:
@@ -144,11 +162,57 @@ func _run() -> void:
 	get_tree().quit()
 
 
-# camera just behind and above the road at s, using the road's own up
-func _chase(s: float, back: float, height: float, ahead: float, fov: float) -> void:
-	var eye := _track.to_world(s - back, 0.0, height)
-	var target := _track.to_world(s + ahead, 0.0, 1.0)
-	_look(eye, target, _track.up_at(s), fov)
+# The tour of a level this script knows nothing about: every section, the other branch
+# of every fork (DESIGN.md section 12), and the whole lap twice.
+func _run_any() -> void:
+	for sec: Dictionary in _level.sections:
+		_chase((float(sec["s0"]) + float(sec["s1"])) * 0.5, 8.0, 3.4, 16.0, 74.0)
+		await _shoot(String(sec["mark"]))
+	var lo := _track.pos[0]
+	var hi := _track.pos[0]
+	for p in _track.pos:
+		lo = lo.min(p)
+		hi = hi.max(p)
+	var forks: Variant = _track.get(&"forks")
+	if forks is Array:
+		for i in (forks as Array).size():
+			var fork: Object = (forks as Array)[i]
+			var alt: Variant = fork.get(&"alt")
+			if not (alt is TrackPath):
+				continue
+			var branch: TrackPath = alt
+			# the middle of the stretch that is the alt lap's own
+			var from: Variant = fork.get(&"split_s")
+			var to: Variant = fork.get(&"merge_alt")
+			var mid := branch.length * 0.5
+			if from is float and to is float:
+				mid = (float(from) + float(to)) * 0.5
+			_chase(mid, 8.0, 3.4, 16.0, 74.0, branch)
+			await _shoot("fork%d_alt" % i)
+			for p in branch.pos:
+				lo = lo.min(p)
+				hi = hi.max(p)
+	# the whole lap: from a corner above it, and from straight above with north up
+	var centre := (lo + hi) * 0.5
+	var half := (hi - lo) * 0.5
+	var reach := maxf(half.length(), 40.0)
+	_look(centre + Vector3(-0.62, 0.5, 0.6).normalized() * reach * 1.7, centre, Vector3.UP, 54.0)
+	await _shoot("overview")
+	var aspect := float(get_viewport().size.x) / maxf(float(get_viewport().size.y), 1.0)
+	var tan_half := tan(deg_to_rad(25.0))
+	var up_by := maxf((half.z + 20.0) / tan_half, (half.x + 20.0) / (tan_half * aspect))
+	_look(Vector3(centre.x, hi.y + up_by, centre.z), centre, Vector3(0, 0, -1), 50.0)
+	await _shoot("overview_top")
+	get_tree().quit()
+
+
+# camera just behind and above the road at s, using the road's own up (`lap`: on that
+# lap instead of the level's main one)
+func _chase(s: float, back: float, height: float, ahead: float, fov: float, lap: TrackPath = null) -> void:
+	var on := lap if lap != null else _track
+	var eye := on.to_world(s - back, 0.0, height)
+	var target := on.to_world(s + ahead, 0.0, 1.0)
+	_look(eye, target, on.up_at(s), fov)
 
 
 func _look(eye: Vector3, target: Vector3, up_vec: Vector3, fov: float) -> void:
@@ -169,4 +233,4 @@ func _shoot(shot_name: String) -> void:
 		await get_tree().process_frame
 	await RenderingServer.frame_post_draw
 	var img := get_viewport().get_texture().get_image()
-	img.save_png(_dir.path_join("level_%02d_%s.png" % [_index, shot_name]))
+	img.save_png(_dir.path_join("%s_%02d_%s.png" % [_prefix, _index, shot_name]))

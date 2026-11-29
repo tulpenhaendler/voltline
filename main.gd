@@ -1,11 +1,11 @@
 extends Node3D
-## VOLTLINE — the game. Builds Coilspire Circuit, the six karts, camera, HUD and sound,
-## and runs the flow: title (the field races on AI behind the card) -> countdown ->
-## race -> results -> again.
+## VOLTLINE — the game. Builds a level (one of LevelCatalog's: Coilspire Circuit until the
+## player chooses another), the six karts, camera, HUD and sound, and runs the flow:
+## title (the field races on AI behind the card) -> countdown -> race -> results -> again.
 ##
 ##   Main (this node, always processing so the keys work while paused)
 ##     World (pausable)
-##       Level            road, scenery, batteries, sky
+##       Level            road, scenery, batteries, sky; replaced when the player chooses another (load_level)
 ##       Race             RaceManager; the karts are its children
 ##       ChaseCamera
 ##     Hud                CanvasLayer
@@ -20,6 +20,10 @@ extends Node3D
 ## on the title and in the pause menu. The prompts follow whichever device was used last
 ## (a pad that is there, or turns up, before any key is pressed counts as used), and an
 ## exported build opens fullscreen unless the settings say otherwise.
+## With more than one level the title screen is also where the track is chosen: the left
+## and right arrows or A and D, on a pad the D-pad or LB and RB, go through the levels
+## (the stick does not), the race behind the card moves to the level shown, and the
+## choice is kept with the settings.
 ## Settings (GameSettings, user://settings.cfg) are loaded before the first frame and
 ## applied at once when they change; the menu itself is a SettingsMenu shown on a HUD card.
 ## The race pauses by itself when the game loses the focus (a system overlay, another
@@ -30,15 +34,19 @@ extends Node3D
 ##   VOLTLINE_AUTOSTART=1      skip the title, straight to the countdown
 ##   VOLTLINE_QUIT_AFTER=12    print the average frame time after that many seconds and quit
 ##   VOLTLINE_VSYNC=0          switch vsync and the frame-rate cap off (so the frame time is the real cost, not the display's)
+##   VOLTLINE_LEVEL=<level>    start on that level, whatever the settings remember: an id of LevelCatalog
+##                             ("coilspire", "neo_taipei") or its place in the menu (0 = the first)
 ##   VOLTLINE_SETTINGS=<file>  keep the settings in that file ("memory": in none). Without it a run with
-##                             AUTOPILOT, AUTOSTART, QUIT_AFTER or WINDOWED, like every headless run, keeps
+##                             AUTOPILOT, AUTOSTART, QUIT_AFTER, WINDOWED or LEVEL, like every headless run, keeps
 ##                             them in memory: automated runs neither read nor write the player's settings
 
 const MAX_FPS := 120                 ## frame-rate cap; vsync stays on, so a 60 Hz display still shows 60
 const ATTRACT_SWITCH := 9.0          ## seconds the title-screen camera stays with one kart
 const WRONG_WAY_AFTER := 1.0         ## seconds of driving back up the lap before the notice shows
 const WRONG_WAY_SPEED := 5.0         ## m/s back up the lap that counts as driving, not as turning round
-const DRIFT_HINT_SECTION := "Capacitor Curve"    ## the first bend of the lap: where the drift button is named
+## The first bend of the lap, where the drift button is named, for a level whose layout
+## does not say (a layout names its own with a constant DRIFT_HINT_SECTION): Coilspire's.
+const DRIFT_HINT_SECTION := "Capacitor Curve"
 const MENU_GUARD := 0.6              ## seconds after the settings close in which a press cannot restart, leave or quit
 ## GameSettings.sbs_mode -> StereoRig.mode
 const STEREO_MODES: Array[int] = [StereoRig.Mode.OFF, StereoRig.Mode.AUTO, StereoRig.Mode.FULL, StereoRig.Mode.HALF]
@@ -66,6 +74,7 @@ var window: GameWindow               ## fullscreen and the screen the game is on
 var stereo: StereoRig                ## 3D for display glasses; follows the settings
 var menu: SettingsMenu               ## the settings menu's list and selection
 var settings_open: bool = false      ## the settings card is up (over the title or over the pause card)
+var drift_hint_section: String = DRIFT_HINT_SECTION     ## display name of the first bend of the level that is up
 
 var _results_in: float = -1.0
 var _results_shown: bool = false
@@ -98,15 +107,12 @@ func _ready() -> void:
 	world.process_mode = Node.PROCESS_MODE_PAUSABLE
 	add_child(world)
 
-	level = Level.new()
-	world.add_child(level)
-	level.build()
+	_build_level(_start_level())
 
 	race = RaceManager.new()
 	race.name = "Race"
 	world.add_child(race)
-	race.setup(level.track, {"batteries": level.batteries, "boost_pads": level.boost_pads,
-			"grid_slots": level.grid_slots, "sections": level.sections}, level.battery_nodes)
+	race.setup(level.track, level.placements, level.battery_nodes)
 	race.spawn_field()
 	player = race.player
 	player_driver = PlayerDriver.new(player)
@@ -121,8 +127,7 @@ func _ready() -> void:
 	hud = Hud.new()
 	hud.name = "Hud"
 	add_child(hud)
-	hud.track_title = CoilspireLayout.TRACK_NAME
-	hud.bind(race, player, level.track)
+	_bind_hud()
 	pad_mode = not Input.get_connected_joypads().is_empty()
 	if pad_mode:
 		_pad_device = Input.get_connected_joypads()[0]
@@ -214,9 +219,40 @@ func start_race() -> void:
 	audio.engine_volume = 1.0
 	race.player_autopilot = _env_on("VOLTLINE_AUTOPILOT")
 	race.start_race()
-	hud.bind(race, player, level.track)      # clears the last race's lap times, popups and banners
+	_bind_hud()                      # clears the last race's lap times, popups and banners
 	_frame_race()
 	camera.follow(player)
+	_save_settings()                 # the level chosen on the title is the one the game opens on from now on
+
+
+## The title screen's track selector: on to the next level of the catalogue (step +1) or
+## back to the one before (-1), round and round. Nothing when there is only one.
+func select_level(step: int) -> void:
+	if step == 0 or LevelCatalog.ids().size() < 2:
+		return
+	var at := LevelCatalog.index_of(level.level_id)
+	if at < 0:
+		at = 0 if step < 0 else -1       # the level that is up has left the catalogue: on to the first, back to the last
+	load_level(LevelCatalog.id_at(at + step))
+
+
+## Another level under the same game. Only on the title screen (and not under the
+## settings menu, nor once the game is closing): the Level node is replaced by a new one,
+## the race is set up on its lap, the six karts go to its grid and the attract race
+## starts again behind the title card. The race, the karts, the camera, the HUD, the
+## sound and the stereo rig stay the objects they were. The choice goes into the
+## settings, which are written when a race starts or the game closes.
+func load_level(id: StringName) -> void:
+	if _quitting or settings_open or race.paused or race.state != RaceManager.State.TITLE:
+		return
+	if id == level.level_id or not LevelCatalog.has(id):
+		return
+	_build_level(id)
+	# at once: the race still holds the batteries of the level that has just gone
+	race.setup(level.track, level.placements, level.battery_nodes)
+	_bind_hud()
+	settings.adopt(&"level", LevelCatalog.index_of(level.level_id))    # nothing to apply: it is up
+	go_title()
 
 
 func toggle_pause() -> void:
@@ -295,6 +331,50 @@ func _show_results() -> void:
 
 
 # ---------------------------------------------------------------------------
+# level
+# ---------------------------------------------------------------------------
+
+# The level this run opens on: the one VOLTLINE_LEVEL names (an id, or a place in the
+# catalogue) if it is set, otherwise the one the settings remember; the first level of
+# the catalogue when that is not there (a level that was taken out, a file from elsewhere).
+func _start_level() -> StringName:
+	var ids := LevelCatalog.ids()
+	var named := OS.get_environment("VOLTLINE_LEVEL")
+	if not named.is_empty():
+		if LevelCatalog.has(StringName(named)):
+			return StringName(named)
+		if named.is_valid_int() and named.to_int() >= 0 and named.to_int() < ids.size():
+			return ids[named.to_int()]
+		print("VOLTLINE level: there is no level '%s' (the levels are %s): starting on '%s'" % [named, str(ids), ids[0]])
+		return ids[0]
+	return ids[settings.level] if settings.level < ids.size() else ids[0]
+
+
+# Puts the level `id` under World, as its first child, in place of the one that is
+# there (none at the start). The caller sets the race up on it.
+func _build_level(id: StringName) -> void:
+	if level != null:
+		# out of the tree before the new one goes in: there is never a second sky, and
+		# the new node is called "Level" like the old one
+		world.remove_child(level)
+		level.free()
+	level = Level.new()
+	level.level_id = id
+	world.add_child(level)
+	world.move_child(level, 0)
+	level.build()
+	drift_hint_section = str(LevelCatalog.constant(level.level_id, &"DRIFT_HINT_SECTION", DRIFT_HINT_SECTION))
+
+
+# The HUD on the race, the player's kart and the level that is up: its name (and, with
+# more than one level, the selector) on the title card, its lap on the minimap.
+func _bind_hud() -> void:
+	hud.track_title = LevelCatalog.title(level.level_id)
+	hud.track_count = LevelCatalog.ids().size()
+	hud.bind(race, player, level.track)
+
+
+# ---------------------------------------------------------------------------
 # settings
 # ---------------------------------------------------------------------------
 
@@ -315,7 +395,9 @@ func _load_settings() -> void:
 
 
 # One setting into the game. Called for every key at the start and for a key whenever
-# its value changes (GameSettings.changed), wherever the change came from.
+# its value changes (GameSettings.changed), wherever the change came from. (`level` is
+# not applied here: it is read once, before the world is built, and load_level() keeps
+# it in step with the level that is up.)
 func _apply_setting(key: StringName) -> void:
 	match key:
 		&"sbs_mode":
@@ -360,7 +442,7 @@ func _show_settings() -> void:
 # read nor write the player's settings (see GameSettings.resolve_path).
 static func _automated() -> bool:
 	return _env_on("VOLTLINE_AUTOPILOT") or _env_on("VOLTLINE_AUTOSTART") or _env_on("VOLTLINE_WINDOWED") \
-			or OS.get_environment("VOLTLINE_QUIT_AFTER").is_valid_float()
+			or OS.get_environment("VOLTLINE_QUIT_AFTER").is_valid_float() or not OS.get_environment("VOLTLINE_LEVEL").is_empty()
 
 
 # ---------------------------------------------------------------------------
@@ -466,6 +548,8 @@ func _unhandled_input(event: InputEvent) -> void:
 				and (event as InputEventKey).physical_keycode == KEY_ESCAPE:
 			if not guarded:
 				quit_game()
+		else:
+			select_level(_level_step(event))
 	elif _results_shown:
 		if event.is_action_pressed(&"confirm"):
 			# A is also the drift button: an A press in the first moment is the player still racing
@@ -534,6 +618,20 @@ static func _menu_direction(event: InputEvent) -> Vector2i:
 			JOY_BUTTON_DPAD_LEFT: return Vector2i.LEFT
 			JOY_BUTTON_DPAD_RIGHT: return Vector2i.RIGHT
 	return Vector2i.ZERO
+
+
+# What a key or a pad button does to the track selector of the title screen: -1 back,
+# +1 on, 0 nothing. Left and right as in a menu (arrows, A D, the D-pad) and LB / RB, on
+# the press only. Not the stick: it gets pushed for other reasons (a thumb at rest, the
+# flick that wakes a pad up), and every step builds a level.
+static func _level_step(event: InputEvent) -> int:
+	if not event.is_pressed() or event.is_echo():
+		return 0
+	if event is InputEventJoypadButton:
+		match (event as InputEventJoypadButton).button_index:
+			JOY_BUTTON_LEFT_SHOULDER: return -1
+			JOY_BUTTON_RIGHT_SHOULDER: return 1
+	return _menu_direction(event).x
 
 
 func _notification(what: int) -> void:
@@ -633,7 +731,7 @@ func _watch_wrong_way(delta: float) -> void:
 	var wrong := false
 	if race.state == RaceManager.State.RACING and not player.finished and not race.player_autopilot \
 			and player.grounded and not player.respawning:
-		var fwd := level.track.fwd_at(player.s)
+		var fwd := player.track.fwd_at(player.s)     # the lap the kart is on: at a fork that may be the other branch
 		var nose := player.heading.dot(fwd)
 		if hud.wrong_way:
 			wrong = nose < -0.3                  # stays up, also at a standstill, until the nose is round
@@ -645,7 +743,7 @@ func _watch_wrong_way(delta: float) -> void:
 
 # The first bend of the first lap: the one moment the drift button is named in the race.
 func _on_section_entered(section_name: String) -> void:
-	if section_name == DRIFT_HINT_SECTION and player.lap <= 1:
+	if section_name == drift_hint_section and player.lap <= 1:
 		hud.flash_banner(drift_hint(), HudDraw.STAGE[1])
 
 
