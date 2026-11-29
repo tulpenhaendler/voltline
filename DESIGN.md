@@ -1092,12 +1092,32 @@ func alt_inner_edge(s_alt: float) -> float  # for meshes: |x| on the alt lap's i
 const ZONE_PAD := 2.0
 ```
 
-`link()` finds the split and the merge by comparing the two centre lines sample by
-sample (they agree to millimetres on the shared road), the side from where the alt
-centre line goes, and the gore / join by walking the alt road's inner edge until it
-leaves / re-enters the main road's width. A fork must not straddle `s = 0`, both
+`link()` finds the split and the merge by comparing the two centre lines (they agree to
+well under a millimetre on the shared road), the side from where the alt centre line
+goes, and the gore / join by walking the alt road's inner edge until it leaves /
+re-enters the main road's width. Soft ranges are rounded outward to whole intervals, so
+an inner rail never begins before its gore. A fork must not straddle `s = 0`, both
 branches must be on the road (`surface`) and railed on their outer sides through the
 zones, and half-widths must be equal and constant through the zones.
+
+**Authoring the two laps** (measured, see the layout that uses it):
+
+- **Pad both programs to a whole number of builder steps.** `TrackBuilder` integrates
+  in 32-bit floats with a step `total / n`, so two programs of different length lay the
+  *same* segments millimetres apart. When `cursor()` is an exact multiple of
+  `TrackBuilder.STEP` the step is exactly 0.25 m and the shared road of the two laps is
+  identical to the resampling floor (0.06 mm before the split, about 0.5 mm after the
+  merge). The last call of each program is a straight that makes it so.
+- The builder spreads curvature half a smoothing window (6 m) beyond every segment: the
+  centre lines part 6 m before the first turn's mark and are one again 6 m after the
+  last turn's end.
+- Each branch's yaw angles and pitch angles cancel, with at least 12 m of straight
+  between a yaw and a pitch segment and between any curve and the split / merge; one
+  straight per branch (two if heights do not cancel by symmetry) is then solved so both
+  reach the merge with the same transform, to 0.3 mm.
+- A rail that begins right after a soft stretch has no flare; a kart overlapping its
+  line there is eased in (never moved sideways in one tick by more than
+  `rail_ease_speed * dt`), so the nose of a gore does not snap a kart or the camera.
 
 ### Kart (`kart/kart.gd`) with forks
 
