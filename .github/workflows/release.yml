@@ -1,0 +1,873 @@
+name: Release Binaries
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v1.0.0). Leave empty for a dry-run artifact build without publishing a GitHub Release."
+        required: false
+        default: ""
+        type: string
+      draft:
+        description: "Publish as a draft GitHub Release (ignored on dry run)"
+        required: false
+        default: false
+        type: boolean
+      prerelease:
+        description: "Mark as a pre-release (auto-enabled if tag contains '-')"
+        required: false
+        default: false
+        type: boolean
+      skip_tests:
+        description: "Skip the full headless test suite (not recommended for production releases)"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+env:
+  GODOT_VERSION: "4.7.2"
+  GODOT_RELEASE: "4.7.2-stable"
+  GODOT_TEMPLATES_DIR_NAME: "4.7.2.stable"
+  GODOT_BASE_URL: "https://github.com/godotengine/godot/releases/download/4.7.2-stable"
+  # Official SHA-512 checksums from godotengine/godot 4.7.2-stable SHA512-SUMS.txt
+  GODOT_SHA512_LINUX: "9aa00f7a605200940bce3027a567b782f49bd8e940dd06ae9e987bd65aee1b1467edd56ed84fcdcbdd44354bf613bdbb4e5d2913e925850368e150c59ed54c65"
+  GODOT_SHA512_WINDOWS: "83decd58fdf67b9d657958a1ae6bf1929c20785315a81effe245874cdc57acb709bf868e00778a96984338c1b29dafdb453c6847747694621c6ecf5da2259993"
+  GODOT_SHA512_MACOS: "38aa16e5bba2083941fc5b3e54be0089bd4cc35e32415f5b9fd9a8a6a7b9818255d44532ea8ef94b5aef56c4b407c2d634fa4f657e4ebe681ebbf59b7bac69ca"
+  GODOT_SHA512_TEMPLATES: "ca4d71c4d7b81dfc15d1a98baa07534aa95b03fdda78a0075b06672e1648d2e5f40980c9adc28d23e1b92e732ee7bf3461997aa804af74ec2fcd7a93ccb84079"
+
+jobs:
+  prepare:
+    name: Resolve release metadata
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      artifact_version: ${{ steps.meta.outputs.artifact_version }}
+      semver: ${{ steps.meta.outputs.semver }}
+      is_release: ${{ steps.meta.outputs.is_release }}
+      is_draft: ${{ steps.meta.outputs.is_draft }}
+      is_prerelease: ${{ steps.meta.outputs.is_prerelease }}
+    steps:
+      - name: Compute version and release flags
+        id: meta
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          SHORT_SHA: ${{ github.sha }}
+          INPUT_TAG: ${{ inputs.tag }}
+          INPUT_DRAFT: ${{ inputs.draft }}
+          INPUT_PRERELEASE: ${{ inputs.prerelease }}
+        run: |
+          set -euo pipefail
+
+          TAG=""
+          IS_RELEASE="false"
+          IS_DRAFT="false"
+          IS_PRERELEASE="false"
+
+          if [ "$EVENT_NAME" = "push" ]; then
+            TAG="$REF_NAME"
+            IS_RELEASE="true"
+            if [[ "$TAG" == *-* ]]; then
+              IS_PRERELEASE="true"
+            fi
+          else
+            TAG="$(printf '%s' "$INPUT_TAG" | xargs)"
+            if [ -n "$TAG" ]; then
+              if ! [[ "$TAG" =~ ^[A-Za-z0-9._-]+$ ]]; then
+                echo "::error::Invalid release tag '$TAG' (allowed: letters, digits, ., _, -)"
+                exit 1
+              fi
+              IS_RELEASE="true"
+              IS_DRAFT="${INPUT_DRAFT:-false}"
+              if [ "${INPUT_PRERELEASE:-false}" = "true" ] || [[ "$TAG" == *-* ]]; then
+                IS_PRERELEASE="true"
+              fi
+            fi
+          fi
+
+          if [ -n "$TAG" ]; then
+            ARTIFACT_VERSION="$TAG"
+          else
+            ARTIFACT_VERSION="dev-${SHORT_SHA:0:7}"
+          fi
+
+          # Extract numeric X.Y.Z for Windows PE VersionInfo and macOS Info.plist
+          CLEAN="${TAG#v}"
+          if [[ "$CLEAN" =~ ^([0-9]+)\.([0-9]+)\.([0-9]+) ]]; then
+            SEMVER="${BASH_REMATCH[1]}.${BASH_REMATCH[2]}.${BASH_REMATCH[3]}"
+          elif [[ "$CLEAN" =~ ^([0-9]+)\.([0-9]+) ]]; then
+            SEMVER="${BASH_REMATCH[1]}.${BASH_REMATCH[2]}.0"
+          else
+            SEMVER="0.0.1"
+          fi
+
+          {
+            echo "tag=$TAG"
+            echo "artifact_version=$ARTIFACT_VERSION"
+            echo "semver=$SEMVER"
+            echo "is_release=$IS_RELEASE"
+            echo "is_draft=$IS_DRAFT"
+            echo "is_prerelease=$IS_PRERELEASE"
+          } >> "$GITHUB_OUTPUT"
+
+          echo "Resolved: tag='$TAG' artifact_version='$ARTIFACT_VERSION' semver='$SEMVER' is_release=$IS_RELEASE draft=$IS_DRAFT prerelease=$IS_PRERELEASE"
+
+  test:
+    name: Headless test suite
+    needs: prepare
+    if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.skip_tests) }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          lfs: false
+
+      - name: Cache Godot ${{ env.GODOT_RELEASE }} Linux editor
+        id: cache-godot
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/godot-ci/${{ env.GODOT_RELEASE }}/linux-editor
+          key: godot-${{ env.GODOT_RELEASE }}-linux-editor-v1
+
+      - name: Install Godot ${{ env.GODOT_RELEASE }} Linux editor
+        if: steps.cache-godot.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          GODOT_DIR="$HOME/.cache/godot-ci/${GODOT_RELEASE}/linux-editor"
+          mkdir -p "$GODOT_DIR"
+          curl -fL --retry 3 -o /tmp/godot.zip "${GODOT_BASE_URL}/Godot_v${GODOT_RELEASE}_linux.x86_64.zip"
+          echo "${GODOT_SHA512_LINUX}  /tmp/godot.zip" | sha512sum -c -
+          unzip -o /tmp/godot.zip -d "$GODOT_DIR"
+          chmod +x "$GODOT_DIR/Godot_v${GODOT_RELEASE}_linux.x86_64"
+          rm -f /tmp/godot.zip
+
+      - name: Run full VOLTLINE test suite
+        shell: bash
+        run: |
+          set -euo pipefail
+          GODOT_BIN="$HOME/.cache/godot-ci/${GODOT_RELEASE}/linux-editor/Godot_v${GODOT_RELEASE}_linux.x86_64"
+          chmod +x "$GODOT_BIN" tools/test.sh
+          GODOT="$GODOT_BIN" ./tools/test.sh
+
+  build-windows:
+    name: Build & verify Windows (x86_64 + arm64)
+    needs: prepare
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          lfs: false
+
+      - name: Cache Godot ${{ env.GODOT_RELEASE }} Windows editor & templates
+        id: cache-godot
+        uses: actions/cache@v4
+        with:
+          path: C:\godot-ci\${{ env.GODOT_RELEASE }}
+          key: godot-${{ env.GODOT_RELEASE }}-windows-build-v1
+
+      - name: Install Godot ${{ env.GODOT_RELEASE }} Windows editor & desktop templates
+        if: steps.cache-godot.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $godotDir = "C:\godot-ci\$env:GODOT_RELEASE"
+          $tplDir = Join-Path $godotDir "editor_data\export_templates\$env:GODOT_TEMPLATES_DIR_NAME"
+          New-Item -ItemType Directory -Force -Path $tplDir | Out-Null
+          # Self-contained marker keeps templates cleanly inside $godotDir for single-path caching
+          New-Item -ItemType File -Force -Path (Join-Path $godotDir "_sc_") | Out-Null
+
+          $editorZip = Join-Path $env:RUNNER_TEMP "godot-win64.zip"
+          $tplZip = Join-Path $env:RUNNER_TEMP "godot-templates.tpz"
+
+          curl.exe -fL --retry 3 -o $editorZip "$env:GODOT_BASE_URL/Godot_v$($env:GODOT_RELEASE)_win64.exe.zip"
+          $h1 = (Get-FileHash -Path $editorZip -Algorithm SHA512).Hash.ToLowerInvariant()
+          if ($h1 -ne $env:GODOT_SHA512_WINDOWS) { throw "Windows editor SHA-512 mismatch: $h1" }
+          Expand-Archive -Path $editorZip -DestinationPath $godotDir -Force
+          Remove-Item -Force $editorZip
+
+          curl.exe -fL --retry 3 -o $tplZip "$env:GODOT_BASE_URL/Godot_v$($env:GODOT_RELEASE)_export_templates.tpz"
+          $h2 = (Get-FileHash -Path $tplZip -Algorithm SHA512).Hash.ToLowerInvariant()
+          if ($h2 -ne $env:GODOT_SHA512_TEMPLATES) { throw "Export templates SHA-512 mismatch: $h2" }
+
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $zip = [System.IO.Compression.ZipFile]::OpenRead($tplZip)
+          try {
+            $wanted = @(
+              "templates/version.txt",
+              "templates/icudt_godot.dat",
+              "templates/windows_release_x86_64.exe",
+              "templates/windows_debug_x86_64.exe",
+              "templates/windows_release_x86_64_console.exe",
+              "templates/windows_debug_x86_64_console.exe",
+              "templates/windows_release_arm64.exe",
+              "templates/windows_debug_arm64.exe",
+              "templates/windows_release_arm64_console.exe",
+              "templates/windows_debug_arm64_console.exe"
+            )
+            foreach ($entry in $zip.Entries) {
+              if ($wanted -contains $entry.FullName) {
+                [System.IO.Compression.ZipFileExtensions]::ExtractToFile($entry, (Join-Path $tplDir $entry.Name), $true)
+              }
+            }
+          } finally {
+            $zip.Dispose()
+            Remove-Item -Force $tplZip
+          }
+
+      - name: Stamp release version into project.godot
+        shell: pwsh
+        env:
+          SEMVER: ${{ needs.prepare.outputs.semver }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $pg = [IO.File]::ReadAllText("project.godot")
+          $pg = [regex]::Replace($pg, '(?m)^config/version=.*\r?\n', '')
+          $pg = [regex]::Replace($pg, '(?m)^(config/name=.*?)(\r?\n)', "`$1`$2config/version=`"$env:SEMVER`"`$2")
+          [IO.File]::WriteAllText("project.godot", $pg, (New-Object Text.UTF8Encoding($false)))
+
+      - name: Export Windows x86_64 and arm64 binaries
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $godot = "C:\godot-ci\$env:GODOT_RELEASE\Godot_v$($env:GODOT_RELEASE)_win64_console.exe"
+          & .\tools\export.ps1 -Target windows -GodotPath $godot
+          & .\tools\export.ps1 -Target windows-arm64 -GodotPath $godot
+
+      - name: Verify PE headers, metadata, and run smoke tests
+        shell: pwsh
+        env:
+          SEMVER: ${{ needs.prepare.outputs.semver }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $godot = "C:\godot-ci\$env:GODOT_RELEASE\Godot_v$($env:GODOT_RELEASE)_win64_console.exe"
+
+          function Assert-PeBinary([string]$Path, [uint16]$ExpectedMachine) {
+            $fs = [IO.File]::OpenRead($Path)
+            $br = New-Object IO.BinaryReader($fs)
+            try {
+              $mz = [Text.Encoding]::ASCII.GetString($br.ReadBytes(2))
+              if ($mz -ne "MZ") { throw "$Path is not a valid PE binary" }
+              $fs.Seek(0x3C, 'Begin') | Out-Null
+              $peOff = $br.ReadInt32()
+              $fs.Seek($peOff, 'Begin') | Out-Null
+              $pe = [Text.Encoding]::ASCII.GetString($br.ReadBytes(4))
+              if ($pe -ne "PE`0`0") { throw "$Path missing PE signature" }
+              $machine = $br.ReadUInt16()
+              if ($machine -ne $ExpectedMachine) {
+                throw "$Path machine mismatch: got 0x$($machine.ToString('X4')), expected 0x$($ExpectedMachine.ToString('X4'))"
+              }
+              $fs.Seek(-4, 'End') | Out-Null
+              $tail = [Text.Encoding]::ASCII.GetString($br.ReadBytes(4))
+              if ($tail -ne "GDPC") { throw "$Path missing embedded GDPC pack footer (got '$tail')" }
+            } finally {
+              $br.Dispose()
+              $fs.Dispose()
+            }
+            $vi = (Get-Item $Path).VersionInfo
+            if ($vi.ProductName -ne "VOLTLINE") { throw "$Path ProductName mismatch: '$($vi.ProductName)'" }
+            if (-not $vi.ProductVersion.StartsWith($env:SEMVER)) {
+              throw "$Path ProductVersion '$($vi.ProductVersion)' does not start with '$env:SEMVER'"
+            }
+            Write-Host "PE OK: $Path (machine=0x$($ExpectedMachine.ToString('X4')), version=$($vi.ProductVersion))"
+          }
+
+          Assert-PeBinary "build\windows\VOLTLINE.exe" 0x8664
+          Assert-PeBinary "build\windows-arm64\VOLTLINE.exe" 0xAA64
+
+          # Native headless smoke test of the exported x86_64 VOLTLINE.exe
+          $env:VOLTLINE_AUTOPILOT = "1"
+          $env:VOLTLINE_AUTOSTART = "1"
+          $env:VOLTLINE_QUIT_AFTER = "1.0"
+          $logFile = Join-Path $env:RUNNER_TEMP "voltline-smoke-win-x64.log"
+          Remove-Item -Force -ErrorAction SilentlyContinue $logFile
+
+          $proc = Start-Process -FilePath (Resolve-Path "build\windows\VOLTLINE.exe").Path `
+            -ArgumentList "--headless --audio-driver Dummy --log-file `"$logFile`"" `
+            -NoNewWindow -PassThru
+          if (-not $proc.WaitForExit(30000)) {
+            $proc.Kill()
+            throw "Windows x86_64 smoke test timed out after 30s"
+          }
+          $logText = if (Test-Path $logFile) { Get-Content $logFile -Raw } else { "" }
+          Write-Host $logText
+          if ($proc.ExitCode -ne 0) { throw "Windows x86_64 binary exited with $($proc.ExitCode)" }
+          if ($logText -notmatch "VOLTLINE simulation:") { throw "Windows x86_64 smoke test did not complete simulation ticks" }
+          if ($logText -match "SCRIPT ERROR|ERROR:|WARNING:") { throw "Windows x86_64 smoke test logged errors or warnings" }
+
+          # Verify arm64 binary's embedded PCK via --main-pack from an empty directory
+          $emptyDir = Join-Path $env:RUNNER_TEMP "voltline-empty"
+          New-Item -ItemType Directory -Force -Path $emptyDir | Out-Null
+          $env:VOLTLINE_QUIT_AFTER = "0.5"
+          $armLog = Join-Path $env:RUNNER_TEMP "voltline-smoke-win-arm64.log"
+          Remove-Item -Force -ErrorAction SilentlyContinue $armLog
+          $armPack = (Resolve-Path "build\windows-arm64\VOLTLINE.exe").Path
+          $p2 = Start-Process -FilePath $godot `
+            -ArgumentList "--headless --audio-driver Dummy --path `"$emptyDir`" --main-pack `"$armPack`" --log-file `"$armLog`"" `
+            -NoNewWindow -PassThru
+          if (-not $p2.WaitForExit(30000)) {
+            $p2.Kill()
+            throw "Windows arm64 pack verification timed out after 30s"
+          }
+          $armText = if (Test-Path $armLog) { Get-Content $armLog -Raw } else { "" }
+          Write-Host $armText
+          if ($p2.ExitCode -ne 0) { throw "Windows arm64 pack check exited with $($p2.ExitCode)" }
+          if ($armText -notmatch "VOLTLINE simulation:") { throw "Windows arm64 pack check did not complete simulation ticks" }
+          if ($armText -match "SCRIPT ERROR|ERROR:|WARNING:") { throw "Windows arm64 pack check logged errors or warnings" }
+
+      - name: Optional Authenticode signing
+        shell: pwsh
+        env:
+          WINDOWS_CERT_PFX_BASE64: ${{ secrets.WINDOWS_CERT_PFX_BASE64 }}
+          WINDOWS_CERT_PASSWORD: ${{ secrets.WINDOWS_CERT_PASSWORD }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          if ([string]::IsNullOrWhiteSpace($env:WINDOWS_CERT_PFX_BASE64)) {
+            Write-Host "No WINDOWS_CERT_PFX_BASE64 secret configured; skipping Authenticode signing."
+            exit 0
+          }
+          $signtool = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin\*\x64\signtool.exe" -ErrorAction SilentlyContinue |
+            Sort-Object FullName -Descending | Select-Object -First 1
+          if ($null -eq $signtool) { throw "signtool.exe not found on runner" }
+          $pfxPath = Join-Path $env:RUNNER_TEMP "codesign.pfx"
+          try {
+            [IO.File]::WriteAllBytes($pfxPath, [Convert]::FromBase64String($env:WINDOWS_CERT_PFX_BASE64))
+            foreach ($exe in @("build\windows\VOLTLINE.exe", "build\windows-arm64\VOLTLINE.exe")) {
+              & $signtool.FullName sign /f $pfxPath /p $env:WINDOWS_CERT_PASSWORD /fd SHA256 /tr "http://timestamp.digicert.com" /td SHA256 $exe
+              if ($LASTEXITCODE -ne 0) { throw "signtool failed for $exe" }
+              $sig = Get-AuthenticodeSignature $exe
+              if ($sig.Status -ne "Valid") { throw "Authenticode signature invalid for ${exe}: $($sig.Status)" }
+            }
+          } finally {
+            Remove-Item -Force -ErrorAction SilentlyContinue $pfxPath
+          }
+
+      - name: Package Windows release archives
+        shell: pwsh
+        env:
+          VER: ${{ needs.prepare.outputs.artifact_version }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          New-Item -ItemType Directory -Force -Path "dist" | Out-Null
+
+          foreach ($arch in @(
+            @{ name = "windows-x86_64"; src = "build\windows\VOLTLINE.exe" },
+            @{ name = "windows-arm64";  src = "build\windows-arm64\VOLTLINE.exe" }
+          )) {
+            $stage = Join-Path $env:RUNNER_TEMP "stage-$($arch.name)"
+            if (Test-Path $stage) { Remove-Item -Recurse -Force $stage }
+            New-Item -ItemType Directory -Force -Path $stage | Out-Null
+            Copy-Item $arch.src (Join-Path $stage "VOLTLINE.exe")
+            Copy-Item "README.md" (Join-Path $stage "README.md")
+            $zipPath = "dist\VOLTLINE-$($env:VER)-$($arch.name).zip"
+            Compress-Archive -Path "$stage\*" -DestinationPath $zipPath -CompressionLevel Optimal -Force
+            Remove-Item -Recurse -Force $stage
+          }
+          Get-ChildItem dist | Select-Object Name, Length
+
+      - name: Upload Windows release archives
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-windows
+          path: dist/VOLTLINE-*-windows-*.zip
+          if-no-files-found: error
+
+  build-linux:
+    name: Build & verify Linux (x86_64 + arm64)
+    needs: prepare
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          lfs: false
+
+      - name: Cache Godot ${{ env.GODOT_RELEASE }} Linux editor & templates
+        id: cache-godot
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cache/godot-ci/${{ env.GODOT_RELEASE }}/linux-editor
+            ~/.local/share/godot/export_templates/${{ env.GODOT_TEMPLATES_DIR_NAME }}
+          key: godot-${{ env.GODOT_RELEASE }}-linux-build-v1
+
+      - name: Install Godot ${{ env.GODOT_RELEASE }} Linux editor & desktop templates
+        if: steps.cache-godot.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          GODOT_DIR="$HOME/.cache/godot-ci/${GODOT_RELEASE}/linux-editor"
+          TPL_DIR="$HOME/.local/share/godot/export_templates/${GODOT_TEMPLATES_DIR_NAME}"
+          mkdir -p "$GODOT_DIR" "$TPL_DIR"
+
+          curl -fL --retry 3 -o /tmp/godot.zip "${GODOT_BASE_URL}/Godot_v${GODOT_RELEASE}_linux.x86_64.zip"
+          echo "${GODOT_SHA512_LINUX}  /tmp/godot.zip" | sha512sum -c -
+          unzip -o /tmp/godot.zip -d "$GODOT_DIR"
+          chmod +x "$GODOT_DIR/Godot_v${GODOT_RELEASE}_linux.x86_64"
+          rm -f /tmp/godot.zip
+
+          curl -fL --retry 3 -o /tmp/templates.tpz "${GODOT_BASE_URL}/Godot_v${GODOT_RELEASE}_export_templates.tpz"
+          echo "${GODOT_SHA512_TEMPLATES}  /tmp/templates.tpz" | sha512sum -c -
+          unzip -j -o /tmp/templates.tpz \
+            templates/version.txt \
+            templates/icudt_godot.dat \
+            templates/linux_release.x86_64 \
+            templates/linux_debug.x86_64 \
+            templates/linux_release.arm64 \
+            templates/linux_debug.arm64 \
+            -d "$TPL_DIR"
+          rm -f /tmp/templates.tpz
+
+      - name: Stamp release version into project.godot
+        shell: bash
+        env:
+          SEMVER: ${{ needs.prepare.outputs.semver }}
+        run: |
+          set -euo pipefail
+          awk -v ver="$SEMVER" '
+            /^config\/version=/ { next }
+            { print }
+            /^config\/name=/ { print "config/version=\"" ver "\"" }
+          ' project.godot > project.godot.tmp
+          mv project.godot.tmp project.godot
+
+      - name: Export Linux x86_64 and arm64 binaries
+        shell: bash
+        run: |
+          set -euo pipefail
+          GODOT_BIN="$HOME/.cache/godot-ci/${GODOT_RELEASE}/linux-editor/Godot_v${GODOT_RELEASE}_linux.x86_64"
+          chmod +x "$GODOT_BIN" tools/export.sh
+          GODOT="$GODOT_BIN" ./tools/export.sh linux
+          GODOT="$GODOT_BIN" ./tools/export.sh linux-arm64
+
+      - name: Verify ELF headers, permissions, and run smoke tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          GODOT_BIN="$HOME/.cache/godot-ci/${GODOT_RELEASE}/linux-editor/Godot_v${GODOT_RELEASE}_linux.x86_64"
+
+          test -x build/linux/VOLTLINE.x86_64
+          test -x build/linux-arm64/VOLTLINE.arm64
+          file build/linux/VOLTLINE.x86_64 | grep -q "ELF 64-bit.*x86-64"
+          file build/linux-arm64/VOLTLINE.arm64 | grep -q "ELF 64-bit.*ARM aarch64"
+          [ "$(tail -c 4 build/linux/VOLTLINE.x86_64)" = "GDPC" ]
+          [ "$(tail -c 4 build/linux-arm64/VOLTLINE.arm64)" = "GDPC" ]
+
+          # Native headless smoke test of exported x86_64 Linux binary
+          SMOKE_LOG="$(mktemp)"
+          RC=0
+          timeout 30 env VOLTLINE_AUTOPILOT=1 VOLTLINE_AUTOSTART=1 VOLTLINE_QUIT_AFTER=1.0 \
+            ./build/linux/VOLTLINE.x86_64 --headless --audio-driver Dummy >"$SMOKE_LOG" 2>&1 || RC=$?
+          cat "$SMOKE_LOG"
+          if [ "$RC" -ne 0 ]; then
+            echo "::error::Linux x86_64 smoke test failed (exit $RC)"
+            exit 1
+          fi
+          grep -q "VOLTLINE simulation:" "$SMOKE_LOG"
+          if grep -Eq "SCRIPT ERROR|ERROR:|WARNING:" "$SMOKE_LOG"; then
+            echo "::error::Linux x86_64 smoke test logged errors or warnings"
+            exit 1
+          fi
+          rm -f "$SMOKE_LOG"
+
+          # Verify arm64 binary's embedded PCK via --main-pack from an empty directory
+          EMPTY_DIR="$(mktemp -d)"
+          ARM_LOG="$(mktemp)"
+          RC=0
+          timeout 30 env VOLTLINE_AUTOPILOT=1 VOLTLINE_AUTOSTART=1 VOLTLINE_QUIT_AFTER=0.5 \
+            "$GODOT_BIN" --headless --audio-driver Dummy --path "$EMPTY_DIR" --main-pack "$PWD/build/linux-arm64/VOLTLINE.arm64" >"$ARM_LOG" 2>&1 || RC=$?
+          cat "$ARM_LOG"
+          if [ "$RC" -ne 0 ]; then
+            echo "::error::Linux arm64 pack verification failed (exit $RC)"
+            exit 1
+          fi
+          grep -q "VOLTLINE simulation:" "$ARM_LOG"
+          if grep -Eq "SCRIPT ERROR|ERROR:|WARNING:" "$ARM_LOG"; then
+            echo "::error::Linux arm64 pack verification logged errors or warnings"
+            exit 1
+          fi
+          rm -rf "$EMPTY_DIR" "$ARM_LOG"
+
+      - name: Package Linux release tarballs
+        shell: bash
+        env:
+          VER: ${{ needs.prepare.outputs.artifact_version }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+
+          package_linux() {
+            arch="$1"
+            bin_src="$2"
+            bin_name="$(basename "$bin_src")"
+            folder="VOLTLINE-${VER}-linux-${arch}"
+            stage="$(mktemp -d)"
+            mkdir -p "$stage/$folder"
+            install -m 755 "$bin_src" "$stage/$folder/$bin_name"
+            install -m 644 README.md "$stage/$folder/README.md"
+            tar -C "$stage" -czf "dist/${folder}.tar.gz" "$folder"
+            rm -rf "$stage"
+          }
+
+          package_linux "x86_64" "build/linux/VOLTLINE.x86_64"
+          package_linux "arm64"  "build/linux-arm64/VOLTLINE.arm64"
+          ls -lh dist/
+
+      - name: Upload Linux release archives
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-linux
+          path: dist/VOLTLINE-*-linux-*.tar.gz
+          if-no-files-found: error
+
+  build-macos:
+    name: Build & verify macOS (Universal arm64 + x86_64)
+    needs: prepare
+    runs-on: macos-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          lfs: false
+
+      - name: Cache Godot ${{ env.GODOT_RELEASE }} macOS editor & templates
+        id: cache-godot
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/godot-ci/${{ env.GODOT_RELEASE }}
+            ~/Library/Application Support/Godot/export_templates/${{ env.GODOT_TEMPLATES_DIR_NAME }}
+          key: godot-${{ env.GODOT_RELEASE }}-macos-build-v1
+
+      - name: Install Godot ${{ env.GODOT_RELEASE }} macOS editor & templates
+        if: steps.cache-godot.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          GODOT_DIR="$HOME/godot-ci/${GODOT_RELEASE}"
+          TPL_DIR="$HOME/Library/Application Support/Godot/export_templates/${GODOT_TEMPLATES_DIR_NAME}"
+          mkdir -p "$GODOT_DIR" "$TPL_DIR"
+
+          curl -fL --retry 3 -o /tmp/godot.zip "${GODOT_BASE_URL}/Godot_v${GODOT_RELEASE}_macos.universal.zip"
+          echo "${GODOT_SHA512_MACOS}  /tmp/godot.zip" | shasum -a 512 -c -
+          ditto -xk /tmp/godot.zip "$GODOT_DIR"
+          rm -f /tmp/godot.zip
+
+          curl -fL --retry 3 -o /tmp/templates.tpz "${GODOT_BASE_URL}/Godot_v${GODOT_RELEASE}_export_templates.tpz"
+          echo "${GODOT_SHA512_TEMPLATES}  /tmp/templates.tpz" | shasum -a 512 -c -
+          unzip -j -o /tmp/templates.tpz \
+            templates/version.txt \
+            templates/icudt_godot.dat \
+            templates/macos.zip \
+            -d "$TPL_DIR"
+          rm -f /tmp/templates.tpz
+
+      - name: Stamp release version into project.godot
+        shell: bash
+        env:
+          SEMVER: ${{ needs.prepare.outputs.semver }}
+        run: |
+          set -euo pipefail
+          awk -v ver="$SEMVER" '
+            /^config\/version=/ { next }
+            { print }
+            /^config\/name=/ { print "config/version=\"" ver "\"" }
+          ' project.godot > project.godot.tmp
+          mv project.godot.tmp project.godot
+
+      - name: Export macOS universal app bundle
+        shell: bash
+        run: |
+          set -euo pipefail
+          GODOT_BIN="$HOME/godot-ci/${GODOT_RELEASE}/Godot.app/Contents/MacOS/Godot"
+          chmod +x tools/export.sh
+          GODOT="$GODOT_BIN" ./tools/export.sh macos
+
+      - name: Code sign macOS app bundle (Developer ID if configured, else ad-hoc)
+        id: sign
+        shell: bash
+        env:
+          MACOS_SIGNING_CERT_P12_BASE64: ${{ secrets.MACOS_SIGNING_CERT_P12_BASE64 }}
+          MACOS_SIGNING_CERT_PASSWORD: ${{ secrets.MACOS_SIGNING_CERT_PASSWORD }}
+          MACOS_SIGNING_IDENTITY: ${{ secrets.MACOS_SIGNING_IDENTITY }}
+        run: |
+          set -euo pipefail
+          APP="build/macos/VOLTLINE.app"
+
+          if [ -n "${MACOS_SIGNING_CERT_P12_BASE64:-}" ] && [ -n "${MACOS_SIGNING_IDENTITY:-}" ]; then
+            KEYCHAIN="$RUNNER_TEMP/voltline-signing.keychain-db"
+            KEYCHAIN_PW="$(openssl rand -hex 24)"
+            CERT_PATH="$RUNNER_TEMP/signing-cert.p12"
+
+            printf '%s' "$MACOS_SIGNING_CERT_P12_BASE64" | base64 --decode > "$CERT_PATH"
+            security create-keychain -p "$KEYCHAIN_PW" "$KEYCHAIN"
+            security set-keychain-settings -lut 21600 "$KEYCHAIN"
+            security unlock-keychain -p "$KEYCHAIN_PW" "$KEYCHAIN"
+            security import "$CERT_PATH" -P "${MACOS_SIGNING_CERT_PASSWORD:-}" -A -t cert -f pkcs12 -k "$KEYCHAIN"
+            security set-key-partition-list -S apple-tool:,apple: -k "$KEYCHAIN_PW" "$KEYCHAIN"
+            security list-keychains -d user -s "$KEYCHAIN" "$HOME/Library/Keychains/login.keychain-db"
+            security default-keychain -d user -s "$KEYCHAIN"
+            rm -f "$CERT_PATH"
+
+            codesign --force --deep --options runtime --timestamp --sign "$MACOS_SIGNING_IDENTITY" "$APP"
+            echo "signed_developer_id=true" >> "$GITHUB_OUTPUT"
+          else
+            # Native Apple ad-hoc signature so Apple Silicon (arm64) accepts the binary
+            codesign --force --deep --sign - "$APP"
+            echo "signed_developer_id=false" >> "$GITHUB_OUTPUT"
+          fi
+
+          codesign --verify --deep --strict --verbose=2 "$APP"
+
+      - name: Verify Universal slices, Info.plist, and run native smoke test
+        shell: bash
+        env:
+          SEMVER: ${{ needs.prepare.outputs.semver }}
+        run: |
+          set -euo pipefail
+          APP="build/macos/VOLTLINE.app"
+          BIN="$APP/Contents/MacOS/VOLTLINE"
+
+          ARCHS="$(lipo -archs "$BIN")"
+          echo "Universal Mach-O architectures: $ARCHS"
+          echo "$ARCHS" | grep -q "arm64"
+          echo "$ARCHS" | grep -q "x86_64"
+
+          PLIST_VER="$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$APP/Contents/Info.plist")"
+          PLIST_ID="$(/usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" "$APP/Contents/Info.plist")"
+          echo "Info.plist: id=$PLIST_ID version=$PLIST_VER"
+          [ "$PLIST_VER" = "$SEMVER" ]
+          [ -n "$PLIST_ID" ]
+
+          # Native headless smoke test with POSIX 30s timeout watchdog (macOS lacks GNU timeout)
+          SMOKE_LOG="$(mktemp)"
+          VOLTLINE_AUTOPILOT=1 VOLTLINE_AUTOSTART=1 VOLTLINE_QUIT_AFTER=1.0 \
+            "$BIN" --headless --audio-driver Dummy >"$SMOKE_LOG" 2>&1 &
+          PID=$!
+          TICKS=0
+          while kill -0 "$PID" 2>/dev/null; do
+            sleep 0.2
+            TICKS=$((TICKS + 1))
+            if [ "$TICKS" -ge 150 ]; then
+              kill -9 "$PID" 2>/dev/null || true
+              wait "$PID" 2>/dev/null || true
+              cat "$SMOKE_LOG"
+              echo "::error::macOS smoke test timed out after 30s"
+              exit 1
+            fi
+          done
+          RC=0
+          wait "$PID" || RC=$?
+          cat "$SMOKE_LOG"
+          if [ "$RC" -ne 0 ]; then
+            echo "::error::macOS smoke test failed (exit $RC)"
+            exit 1
+          fi
+          grep -q "VOLTLINE simulation:" "$SMOKE_LOG"
+          if grep -Eq "SCRIPT ERROR|ERROR:|WARNING:" "$SMOKE_LOG"; then
+            echo "::error::macOS smoke test logged errors or warnings"
+            exit 1
+          fi
+          rm -f "$SMOKE_LOG"
+
+      - name: Package macOS DMG (and optional Apple notarization)
+        shell: bash
+        env:
+          VER: ${{ needs.prepare.outputs.artifact_version }}
+          SIGNED_DEV_ID: ${{ steps.sign.outputs.signed_developer_id }}
+          MACOS_SIGNING_IDENTITY: ${{ secrets.MACOS_SIGNING_IDENTITY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          DMG_PATH="dist/VOLTLINE-${VER}-macos-universal.dmg"
+
+          STAGE="$(mktemp -d)"
+          ditto "build/macos/VOLTLINE.app" "$STAGE/VOLTLINE.app"
+          ln -s /Applications "$STAGE/Applications"
+          cp README.md "$STAGE/README.md"
+
+          # Retry hdiutil create to guard against transient macOS Spotlight/XProtect locks
+          for attempt in 1 2 3; do
+            rm -f "$DMG_PATH"
+            if hdiutil create -volname "VOLTLINE" -srcfolder "$STAGE" -ov -format UDZO "$DMG_PATH"; then
+              break
+            fi
+            if [ "$attempt" -eq 3 ]; then
+              echo "::error::hdiutil create failed after 3 attempts"
+              exit 1
+            fi
+            sleep 4
+          done
+          rm -rf "$STAGE"
+
+          if [ "$SIGNED_DEV_ID" = "true" ] && [ -n "${MACOS_SIGNING_IDENTITY:-}" ]; then
+            codesign --force --timestamp --sign "$MACOS_SIGNING_IDENTITY" "$DMG_PATH"
+            if [ -n "${APPLE_ID:-}" ] && [ -n "${APPLE_TEAM_ID:-}" ] && [ -n "${APPLE_APP_SPECIFIC_PASSWORD:-}" ]; then
+              xcrun notarytool submit "$DMG_PATH" \
+                --apple-id "$APPLE_ID" \
+                --team-id "$APPLE_TEAM_ID" \
+                --password "$APPLE_APP_SPECIFIC_PASSWORD" \
+                --wait
+              xcrun stapler staple "$DMG_PATH"
+              xcrun stapler validate "$DMG_PATH"
+            fi
+          fi
+
+          hdiutil verify "$DMG_PATH"
+          ls -lh "$DMG_PATH"
+
+      - name: Clean up temporary macOS signing keychain
+        if: always()
+        shell: bash
+        run: |
+          KEYCHAIN="$RUNNER_TEMP/voltline-signing.keychain-db"
+          if [ -f "$KEYCHAIN" ]; then
+            security delete-keychain "$KEYCHAIN" || true
+          fi
+          rm -f "$RUNNER_TEMP/signing-cert.p12"
+
+      - name: Upload macOS release DMG
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-macos
+          path: dist/VOLTLINE-*-macos-universal.dmg
+          if-no-files-found: error
+
+  publish:
+    name: Checksums & publish GitHub Release
+    needs: [prepare, test, build-windows, build-linux, build-macos]
+    if: >-
+      always() &&
+      needs.prepare.result == 'success' &&
+      contains(fromJSON('["success", "skipped"]'), needs.test.result) &&
+      needs.build-windows.result == 'success' &&
+      needs.build-linux.result == 'success' &&
+      needs.build-macos.result == 'success'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download all platform release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: release-*
+          path: dist
+          merge-multiple: true
+
+      - name: Verify all platform artifacts and generate SHA256SUMS.txt
+        shell: bash
+        env:
+          VER: ${{ needs.prepare.outputs.artifact_version }}
+        run: |
+          set -euo pipefail
+          EXPECTED=(
+            "VOLTLINE-${VER}-windows-x86_64.zip"
+            "VOLTLINE-${VER}-windows-arm64.zip"
+            "VOLTLINE-${VER}-linux-x86_64.tar.gz"
+            "VOLTLINE-${VER}-linux-arm64.tar.gz"
+            "VOLTLINE-${VER}-macos-universal.dmg"
+          )
+          for f in "${EXPECTED[@]}"; do
+            if [ ! -s "dist/$f" ]; then
+              echo "::error::Missing or empty release archive: dist/$f"
+              exit 1
+            fi
+          done
+
+          (cd dist && LC_ALL=C sha256sum "${EXPECTED[@]}" > SHA256SUMS.txt)
+          cat dist/SHA256SUMS.txt
+
+          {
+            echo "## VOLTLINE \`${VER}\` Release Artifacts"
+            echo ""
+            echo "| File | Size | SHA-256 |"
+            echo "|---|---|---|"
+            for f in "${EXPECTED[@]}"; do
+              sz="$(du -h "dist/$f" | awk '{print $1}')"
+              sha="$(awk -v fn="$f" '$2 == fn {print $1}' dist/SHA256SUMS.txt)"
+              echo "| \`$f\` | $sz | \`$sha\` |"
+            done
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload consolidated release bundle artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: VOLTLINE-${{ needs.prepare.outputs.artifact_version }}-all-platforms
+          path: dist/*
+          if-no-files-found: error
+
+      - name: Publish GitHub Release
+        if: needs.prepare.outputs.is_release == 'true'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          VER: ${{ needs.prepare.outputs.artifact_version }}
+          IS_DRAFT: ${{ needs.prepare.outputs.is_draft }}
+          IS_PRERELEASE: ${{ needs.prepare.outputs.is_prerelease }}
+        run: |
+          set -euo pipefail
+
+          cat > /tmp/release-notes.md <<EOF
+          ## Downloads
+
+          | Platform | Architecture | File |
+          |---|---|---|
+          | **Windows** | x86_64 (64-bit PC / Handheld) | \`VOLTLINE-${VER}-windows-x86_64.zip\` |
+          | **Windows** | ARM64 (Snapdragon / Copilot+ PC) | \`VOLTLINE-${VER}-windows-arm64.zip\` |
+          | **Linux** | x86_64 (Desktop / Steam Deck) | \`VOLTLINE-${VER}-linux-x86_64.tar.gz\` |
+          | **Linux** | ARM64 | \`VOLTLINE-${VER}-linux-arm64.tar.gz\` |
+          | **macOS** | Universal (Apple Silicon + Intel) | \`VOLTLINE-${VER}-macos-universal.dmg\` |
+          | **Checksums** | SHA-256 | \`SHA256SUMS.txt\` |
+
+          ## Quick Start
+
+          - **Windows:** Extract the \`.zip\` archive and run \`VOLTLINE.exe\`. *(If Windows SmartScreen prompts on first launch, click **More info** -> **Run anyway**.)*
+          - **Linux:** Extract with \`tar -xzf VOLTLINE-${VER}-linux-x86_64.tar.gz\` and launch \`./VOLTLINE-${VER}-linux-x86_64/VOLTLINE.x86_64\`.
+          - **macOS:** Open \`VOLTLINE-${VER}-macos-universal.dmg\` and drag **VOLTLINE.app** into **Applications**.
+            *(For ad-hoc signed community builds without Apple notarization, if macOS Gatekeeper blocks the first launch, run \`xattr -cr /Applications/VOLTLINE.app\` in Terminal or allow it under **System Settings -> Privacy & Security**.)*
+
+          All binaries are self-contained Godot ${GODOT_VERSION} Forward+ builds verified by the automated test suite and native OS smoke tests.
+
+          ### Verify checksums
+
+          \`\`\`sh
+          # Linux
+          sha256sum -c SHA256SUMS.txt --ignore-missing
+
+          # macOS
+          grep macos SHA256SUMS.txt | shasum -a 256 -c -
+          \`\`\`
+          EOF
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/* --clobber
+            gh release edit "$TAG" --title "VOLTLINE $TAG" --notes-file /tmp/release-notes.md
+          else
+            FLAGS=(
+              --title "VOLTLINE $TAG"
+              --target "$GITHUB_SHA"
+              --notes-file /tmp/release-notes.md
+              --generate-notes
+            )
+            if [ "$IS_DRAFT" = "true" ]; then
+              FLAGS+=(--draft)
+            fi
+            if [ "$IS_PRERELEASE" = "true" ]; then
+              FLAGS+=(--prerelease)
+            fi
+            gh release create "$TAG" dist/* "${FLAGS[@]}"
+          fi
