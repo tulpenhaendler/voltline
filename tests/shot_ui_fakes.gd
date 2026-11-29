@@ -56,6 +56,14 @@ class FakeKartExtra extends FakeKart:
 	var boost_stage: int = 0
 
 
+## FakeKart plus the lap it is on, which the real Kart has since a track can fork
+## (DESIGN.md section 12): `track` is the lap its s and x are measured on, the main lap
+## or, on the other branch of a fork, that fork's alt lap. Hud puts the kart's dot on
+## the minimap by it; a kart without one is taken to be on the track Hud was bound to.
+class FakeLapKart extends FakeKart:
+	var track: TrackPath
+
+
 class FakeRace extends RefCounted:
 	enum State { TITLE, COUNTDOWN, RACING, FINISHED }
 
@@ -79,12 +87,15 @@ const NAMES: Array[String] = ["VOLT", "OHM", "FARAD", "JOULE", "HERTZ", "GAUSS"]
 const COLORS: Array[String] = ["#7df9ff", "#ff4d6d", "#ffd23f", "#7dff5a", "#ff8c2b", "#c77dff"]
 
 
-## A race with six karts spread along the track; karts[0] is the player.
-static func make_race(track: TrackPath) -> FakeRace:
+## A race with six karts spread along the track; karts[0] is the player. lap_karts:
+## the karts are FakeLapKarts, on `track` to begin with.
+static func make_race(track: TrackPath, lap_karts: bool = false) -> FakeRace:
 	var race := FakeRace.new()
 	race.track = track
 	for i in 6:
-		var k := FakeKart.new()
+		var k: FakeKart = FakeLapKart.new() if lap_karts else FakeKart.new()
+		if lap_karts:
+			(k as FakeLapKart).track = track
 		k.display_name = NAMES[i]
 		k.kart_color = Color(COLORS[i])
 		k.is_player = i == 0
