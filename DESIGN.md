@@ -113,7 +113,10 @@ main.tscn, main.gd       foundation writes a placeholder track viewer; integrati
 DESIGN.md                this file
 README.md                integration
 tools/test.sh            foundation (runs --import, then every tests/test_*.gd headless)
-tools/export_windows.sh  integration (builds build/windows/VOLTLINE.exe; preset in export_presets.cfg)
+tools/export.sh, export.ps1  release builds per target (windows, windows-arm64, linux, linux-arm64, macos, all; presets in export_presets.cfg)
+tools/export_windows.sh  the Windows x86_64 build (calls export.sh windows)
+.github/workflows/       ci.yml (the test suite on every push to main and every pull request),
+                         release.yml (a `v*` tag or a manual run: tests, builds and smoke-tests every platform, publishes a GitHub Release)
 core/                    foundation
   track_path.gd            class_name TrackPath
   track_builder.gd         class_name TrackBuilder
@@ -838,10 +841,13 @@ SHOT_PART=settings SHOT_DIR=/abs/dir $GODOT --path "$PROJ" --audio-driver Dummy 
 # what a frame costs the main thread (script work per frame, simulation tick, long frames)
 PERF_SECONDS=10 $GODOT --path "$PROJ" --audio-driver Dummy --resolution 1920x1080 --position 40,40 res://tests/shot_race_perf.tscn
 
-# the Windows exe: build/windows/VOLTLINE.exe, one file with the game data embedded.
-# Needs windows_release_x86_64.exe and windows_debug_x86_64.exe of the 4.7.2 export
-# templates in ~/Library/Application Support/Godot/export_templates/4.7.2.stable/
-tools/export_windows.sh
+# release builds: GitHub Actions makes them (.github/workflows/release.yml: push a tag v1.2.3, or
+# run "Release Binaries" by hand; an empty tag is a dry run that only uploads the artifacts).
+# Locally: tools/export.sh <windows|windows-arm64|linux|linux-arm64|macos|all> with GODOT set
+# and the 4.7.2 export templates installed for the OS (Linux: ~/.local/share/godot/export_templates/4.7.2.stable/,
+# Mac: ~/Library/Application Support/Godot/export_templates/4.7.2.stable/). Outputs land in build/,
+# which git ignores: nothing built is committed.
+tools/export.sh windows
 
 # the real game for 12 s, then the frame-time report and a clean exit
 VOLTLINE_QUIT_AFTER=12 $GODOT --path "$PROJ" --audio-driver Dummy --resolution 1280x720 --position 60,60

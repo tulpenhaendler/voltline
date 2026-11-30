@@ -479,6 +479,24 @@ jobs:
           fi
           rm -f "$SMOKE_LOG"
 
+          # The same on the second track, Neo Taipei (cel-shaded, with the fork): the
+          # shipped binary must hold the whole level and race on it
+          TAIPEI_LOG="$(mktemp)"
+          RC=0
+          timeout 60 env VOLTLINE_LEVEL=neo_taipei VOLTLINE_AUTOPILOT=1 VOLTLINE_AUTOSTART=1 VOLTLINE_QUIT_AFTER=3.0 \
+            ./build/linux/VOLTLINE.x86_64 --headless --audio-driver Dummy >"$TAIPEI_LOG" 2>&1 || RC=$?
+          cat "$TAIPEI_LOG"
+          if [ "$RC" -ne 0 ]; then
+            echo "::error::Linux x86_64 Neo Taipei smoke test failed (exit $RC)"
+            exit 1
+          fi
+          grep -q "VOLTLINE simulation:" "$TAIPEI_LOG"
+          if grep -Eq "SCRIPT ERROR|ERROR:|WARNING:|there is no level" "$TAIPEI_LOG"; then
+            echo "::error::Linux x86_64 Neo Taipei smoke test logged errors or warnings"
+            exit 1
+          fi
+          rm -f "$TAIPEI_LOG"
+
           # Verify arm64 binary's embedded PCK via --main-pack from an empty directory
           EMPTY_DIR="$(mktemp -d)"
           ARM_LOG="$(mktemp)"
