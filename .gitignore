@@ -1,5 +1,9 @@
 # Godot editor cache (regenerated on import)
 .godot/
 
+# Local export outputs (preserve build/.gdignore)
+build/*
+!build/.gdignore
+
 # macOS
 .DS_Store

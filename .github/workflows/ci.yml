@@ -1,0 +1,57 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  GODOT_RELEASE: "4.7.2-stable"
+  GODOT_BASE_URL: "https://github.com/godotengine/godot/releases/download/4.7.2-stable"
+  GODOT_SHA512_LINUX: "9aa00f7a605200940bce3027a567b782f49bd8e940dd06ae9e987bd65aee1b1467edd56ed84fcdcbdd44354bf613bdbb4e5d2913e925850368e150c59ed54c65"
+
+jobs:
+  test:
+    name: Headless test suite (Godot 4.7.2)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          lfs: false
+
+      - name: Cache Godot ${{ env.GODOT_RELEASE }} Linux editor
+        id: cache-godot
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/godot-ci/${{ env.GODOT_RELEASE }}/linux-editor
+          key: godot-${{ env.GODOT_RELEASE }}-linux-editor-v1
+
+      - name: Install Godot ${{ env.GODOT_RELEASE }} Linux editor
+        if: steps.cache-godot.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          GODOT_DIR="$HOME/.cache/godot-ci/${GODOT_RELEASE}/linux-editor"
+          mkdir -p "$GODOT_DIR"
+          curl -fL --retry 3 -o /tmp/godot.zip "${GODOT_BASE_URL}/Godot_v${GODOT_RELEASE}_linux.x86_64.zip"
+          echo "${GODOT_SHA512_LINUX}  /tmp/godot.zip" | sha512sum -c -
+          unzip -o /tmp/godot.zip -d "$GODOT_DIR"
+          chmod +x "$GODOT_DIR/Godot_v${GODOT_RELEASE}_linux.x86_64"
+          rm -f /tmp/godot.zip
+
+      - name: Run full VOLTLINE test suite
+        shell: bash
+        run: |
+          set -euo pipefail
+          GODOT_BIN="$HOME/.cache/godot-ci/${GODOT_RELEASE}/linux-editor/Godot_v${GODOT_RELEASE}_linux.x86_64"
+          chmod +x "$GODOT_BIN" tools/test.sh
+          GODOT="$GODOT_BIN" ./tools/test.sh
